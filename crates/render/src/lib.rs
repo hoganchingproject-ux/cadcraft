@@ -515,18 +515,7 @@ impl<'a> Cull<'a> {
         let found = ix.tree.locate_in_envelope_intersecting(rstar::AABB::from_corners([local.min.x, local.min.y], [local.max.x, local.max.y]));
         let mut places: Vec<usize> = found.map(|g| g.data).chain(ix.unboxed.iter().copied()).collect();
         places.sort_unstable();
-        // The objects at those places, reading only the chunks they are in.
-        let mut objects = Vec::with_capacity(places.len());
-        let mut chunks = blk.entities.chunk_slices();
-        let (mut start, mut chunk): (usize, &[std::sync::Arc<Entity>]) = (0, &[]);
-        for at in places {
-            while at - start >= chunk.len() {
-                start += chunk.len();
-                chunk = chunks.next()?.1;
-            }
-            objects.extend(chunk.get(at - start).map(|e| (at, e)));
-        }
-        Some(objects)
+        objects_at(&blk.entities, places)
     }
 
     /// Whether box `eb` (`None`: not known, so it may reach anywhere) mapped through `xf` reaches
@@ -1034,6 +1023,22 @@ pub use table::{
     MAX_LAYOUT_CELLS, TableFill, TableGeom, TableLine, TableText, layout_table_text, table_covered, table_geometry, table_style_of,
     table_text_mtext_params,
 };
+
+/// The objects of `store` at `places` (ascending) with their places, reading only the chunks they
+/// are in. `None` when a place is past the end.
+fn objects_at(store: &cadcraft_doc::EntityStore, places: Vec<usize>) -> Option<Vec<(usize, &std::sync::Arc<Entity>)>> {
+    let mut objects = Vec::with_capacity(places.len());
+    let mut chunks = store.chunk_slices();
+    let (mut start, mut chunk): (usize, &[std::sync::Arc<Entity>]) = (0, &[]);
+    for at in places {
+        while at - start >= chunk.len() {
+            start += chunk.len();
+            chunk = chunks.next()?.1;
+        }
+        objects.extend(chunk.get(at - start).map(|e| (at, e)));
+    }
+    Some(objects)
+}
 
 mod blocks;
 pub use blocks::{BlockGrid, attribute_shown, block_grid};
