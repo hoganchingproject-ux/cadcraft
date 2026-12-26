@@ -26,6 +26,9 @@ const MAX_CUT_EXPANSION: usize = 4 * MAX_BLOCK_EXPANSION;
 /// ([`DisplayList::truncated`]) the changed objects are drawn up to the limit, and what an unchanged
 /// object lacked it still lacks until the next build, even when objects that went make room for it.
 ///
+/// A changed object is drawn wherever it is, also off the window ([`Options::view`]) where a build
+/// leaves it out: finding its place among the others costs more than drawing it.
+///
 /// False, and the list as it was, when the edit reaches past the objects it changed (a layer, a
 /// style, a block or a drawing variable changed, or the drawing order), so that everything has to
 /// be built.
