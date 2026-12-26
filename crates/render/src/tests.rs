@@ -5293,3 +5293,17 @@ fn a_large_block_seen_through_a_viewport_keeps_linetype_text_near_the_window() {
     assert!(points(Some("GAS"), None) > points(None, None), "the text shows");
     assert_eq!(points(Some("GAS"), window), points(Some("GAS"), None));
 }
+
+/// What a screen build measured is kept for the next one, but not the drawing: closing it frees its
+/// objects and blocks.
+#[test]
+fn a_screen_build_does_not_keep_the_drawing() {
+    let line = |x: f64| EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(x, 0.0, 0.0), b: Vec3::new(x + 1.0, 1.0, 0.0) });
+    let (mut d, _) = block_drawing((0..100).map(|i| line(f64::from(i) * 10.0)).collect());
+    let h = d.add(&Space::Model, Common::default(), line(0.0)).unwrap();
+    let (block, entity) = (std::sync::Arc::downgrade(d.blocks.get("NEAR").unwrap()), std::sync::Arc::downgrade(d.model.get(h).unwrap()));
+    let list = build(&d, &Space::Model, &Options { view: Some(Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(50.0, 50.0))), ..Default::default() });
+    assert!(!list.prims.is_empty() && list.prims.len() < 100, "culled with the block's grid");
+    drop(d);
+    assert_eq!((block.strong_count(), entity.strong_count()), (0, 0));
+}
