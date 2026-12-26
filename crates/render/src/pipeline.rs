@@ -328,16 +328,25 @@ fn on_screen(d: &Drawing, store: &cadcraft_doc::EntityStore, opts: &Options, eve
 
 /// The bounds measured for the last drawing built, kept between builds: the canvas rebuilds its
 /// list at every zoom step and after every edit, and measuring a site plan's every insert anew
-/// costs more than the build it saves. Each entry holds its entity, so an edited entity's new
-/// allocation can never take the address of one still listed here.
+/// costs more than the build it saves. Each entry refers to its entity, so an edited entity's
+/// new allocation can never take the address of one still listed here, but doesn't keep it: a
+/// closed drawing is freed.
 struct BoundsMemo {
-    /// What the bounds of an unchanged entity also depend on: the block definitions (held, so
-    /// compared by address), and a hash of layer visibility and annotation scale.
-    blocks: Vec<std::sync::Arc<cadcraft_doc::Block>>,
+    /// What the bounds of an unchanged entity also depend on: the block definitions (compared
+    /// by address), and a hash of layer visibility and annotation scale.
+    blocks: Vec<std::sync::Weak<cadcraft_doc::Block>>,
     context: u64,
     /// Each entity's bounds, and whether they are only an estimate that can fall short of what
     /// is drawn (see [`super::blocks::estimated`]).
-    by_entity: std::collections::HashMap<usize, (std::sync::Arc<Entity>, Bounds2, bool)>,
+    by_entity: std::collections::HashMap<usize, (std::sync::Weak<Entity>, Bounds2, bool)>,
+}
+
+impl BoundsMemo {
+    /// Whether the block definitions of `d` are those the bounds were measured with.
+    fn same_blocks(&self, d: &Drawing) -> bool {
+        self.blocks.len() == d.blocks.len()
+            && self.blocks.iter().zip(d.blocks.values()).all(|(a, b)| std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)))
+    }
 }
 
 /// Shared and never taken out: screen builds run in the background while the pointer picks, and
@@ -417,8 +426,7 @@ impl KnownBounds {
 pub fn known_bounds_of(d: &Drawing) -> Option<KnownBounds> {
     let context = bounds_context(d);
     let m = BOUNDS_MEMO.lock().ok()?.clone()?;
-    let same_blocks = m.blocks.len() == d.blocks.len() && m.blocks.iter().zip(d.blocks.values()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
-    (m.context == context && same_blocks).then_some(KnownBounds(m))
+    (m.context == context && m.same_blocks(d)).then_some(KnownBounds(m))
 }
 
 /// Bounds of model space's entities in store order, with whether each is only an estimate,
@@ -427,10 +435,8 @@ pub fn known_bounds_of(d: &Drawing) -> Option<KnownBounds> {
 fn model_bounds(d: &Drawing, store: &cadcraft_doc::EntityStore) -> Vec<(Bounds2, bool)> {
     let context = bounds_context(d);
     let previous = BOUNDS_MEMO.lock().ok().and_then(|m| m.clone());
-    let same_blocks =
-        |m: &BoundsMemo| m.blocks.len() == d.blocks.len() && m.blocks.iter().zip(d.blocks.values()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
     let empty = std::collections::HashMap::new();
-    let old = previous.as_deref().filter(|m| m.context == context && same_blocks(m)).map_or(&empty, |m| &m.by_entity);
+    let old = previous.as_deref().filter(|m| m.context == context && m.same_blocks(d)).map_or(&empty, |m| &m.by_entity);
     let mut cache = cadcraft_doc::BlockBoundsCache::default();
     let mut estimated = std::collections::HashMap::new();
     let mut by_entity = std::collections::HashMap::with_capacity(store.len());
@@ -441,12 +447,12 @@ fn model_bounds(d: &Drawing, store: &cadcraft_doc::EntityStore) -> Vec<(Bounds2,
             Some((_, b, est)) => (*b, *est),
             None => (cadcraft_doc::entity_bounds_cached(d, e, 0, &mut cache), super::blocks::estimated(d, e, &mut estimated, 0)),
         };
-        by_entity.insert(key, (std::sync::Arc::clone(e), b, est));
+        by_entity.insert(key, (std::sync::Arc::downgrade(e), b, est));
         out.push((b, est));
     }
     drop(previous);
     if let Ok(mut m) = BOUNDS_MEMO.lock() {
-        *m = Some(std::sync::Arc::new(BoundsMemo { blocks: d.blocks.values().cloned().collect(), context, by_entity }));
+        *m = Some(std::sync::Arc::new(BoundsMemo { blocks: d.blocks.values().map(std::sync::Arc::downgrade).collect(), context, by_entity }));
     }
     out
 }
