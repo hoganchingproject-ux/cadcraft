@@ -55,12 +55,10 @@ pub(crate) fn sub_ctx<'a>(ctx: &Ctx<'a>, e: &Entity, m: Mat3) -> Ctx<'a> {
 /// Blocks with fewer entities than this are drawn whole (measuring is not worth it).
 const CULL_MIN_ENTITIES: usize = 64;
 
-/// The entities of a large block with their bounds (block coordinates, entity order) and a grid
+/// The bounds of a large block's entities (block coordinates, entity order) and a grid
 /// over them, so the entities near an area are found without visiting every one: hovering over
 /// a site plan held in one block searched its millions of entities at every mouse move.
 pub struct BlockGrid {
-    /// The block's entities, in its order (held: indexed access, and kept alive with the memo).
-    pub entities: Vec<std::sync::Arc<Entity>>,
     /// Each entity's bounds, widened by a tenth of its size (approximate text boxes).
     pub bounds: Vec<super::Bounds2>,
     /// Entities whose bounds can fall far short of what is drawn ([`estimated`]): never left out.
@@ -213,14 +211,15 @@ impl BlockGrid {
 }
 
 /// Block grids kept between builds for the drawing state they were made in (see
-/// `pipeline::bounds_context`, which covers the block definitions by address). The memo holds
+/// `pipeline::bounds_context`, which covers the block definitions by address). The memo refers to
 /// every block definition of that state and each block with a grid, so a changed block's new
-/// allocation never takes an old address. Each block has one slot: threads that meet the same block together wait for one build
-/// instead of each building its index.
+/// allocation never takes an old address, but keeps none of them: a closed drawing is freed. Each
+/// block has one slot: threads that meet the same block together wait for one build instead of
+/// each building its index.
 struct BlockMemo {
     context: u64,
-    _blocks: Vec<std::sync::Arc<cadcraft_doc::Block>>,
-    by_block: std::collections::HashMap<usize, (std::sync::Arc<cadcraft_doc::Block>, IndexSlot)>,
+    _blocks: Vec<std::sync::Weak<cadcraft_doc::Block>>,
+    by_block: std::collections::HashMap<usize, (std::sync::Weak<cadcraft_doc::Block>, IndexSlot)>,
 }
 
 type IndexSlot = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<BlockGrid>>>;
@@ -239,9 +238,13 @@ pub(crate) fn block_grid_in(d: &cadcraft_doc::Drawing, blk: &std::sync::Arc<cadc
     let key = std::sync::Arc::as_ptr(blk) as usize;
     let slot = BLOCK_BOUNDS.lock().ok().and_then(|mut m| {
         if m.as_ref().is_none_or(|m| m.context != context) {
-            *m = Some(BlockMemo { context, _blocks: d.blocks.values().cloned().collect(), by_block: std::collections::HashMap::new() });
+            *m = Some(BlockMemo {
+                context,
+                _blocks: d.blocks.values().map(std::sync::Arc::downgrade).collect(),
+                by_block: std::collections::HashMap::new(),
+            });
         }
-        m.as_mut().map(|m| std::sync::Arc::clone(&m.by_block.entry(key).or_insert_with(|| (std::sync::Arc::clone(blk), IndexSlot::default())).1))
+        m.as_mut().map(|m| std::sync::Arc::clone(&m.by_block.entry(key).or_insert_with(|| (std::sync::Arc::downgrade(blk), IndexSlot::default())).1))
     });
     match slot {
         Some(slot) => std::sync::Arc::clone(slot.get_or_init(|| build_block_grid(d, blk))),
@@ -251,8 +254,8 @@ pub(crate) fn block_grid_in(d: &cadcraft_doc::Drawing, blk: &std::sync::Arc<cadc
 
 fn build_block_grid(d: &cadcraft_doc::Drawing, blk: &cadcraft_doc::Block) -> std::sync::Arc<BlockGrid> {
     let mut cache = cadcraft_doc::BlockBoundsCache::default();
-    let entities: Vec<std::sync::Arc<Entity>> = blk.entities.iter().cloned().collect();
-    let bounds: Vec<super::Bounds2> = entities
+    let bounds: Vec<super::Bounds2> = blk
+        .entities
         .iter()
         .map(|be| {
             // Depth 1, as the renderer draws them: entities inside a block are not scaled for
@@ -266,9 +269,9 @@ fn build_block_grid(d: &cadcraft_doc::Drawing, blk: &cadcraft_doc::Block) -> std
     // A constant attribute definition is measured by its tag, as when it is edited, but a
     // reference draws its value.
     let constant = |be: &Entity| matches!(&be.kind, EntityKind::AttDef(a) if a.constant);
-    let kept = (0u32..).zip(&entities).filter(|(_, be)| constant(be) || estimated(d, be, &mut est, 1)).map(|(i, _)| i).collect();
+    let kept = (0u32..).zip(blk.entities.iter()).filter(|(_, be)| constant(be) || estimated(d, be, &mut est, 1)).map(|(i, _)| i).collect();
     let grid = Grid::build(&bounds);
-    std::sync::Arc::new(BlockGrid { entities, bounds, kept, grid })
+    std::sync::Arc::new(BlockGrid { bounds, kept, grid })
 }
 
 /// A proxy entity draws its proxy graphics as AutoCAD does with PROXYSHOW 1, like block contents:
@@ -391,14 +394,14 @@ pub(crate) fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc:
             };
             // On the screen, only those near the build window, from the block's grid, in block
             // order, with the window in this copy's coordinates; otherwise all.
-            let on_screen = grid.as_ref().zip(window).and_then(|(grid, w)| {
+            let near = near.or_else(|| {
+                let (grid, w) = grid.as_ref().zip(window)?;
                 let inv = sub.xf.inverse()?;
-                Some((grid, grid.near(&super::Bounds2::from_points(w.corners().iter().map(|p| inv.apply(*p))))))
+                crate::objects_at(&blk.entities, grid.near(&super::Bounds2::from_points(w.corners().iter().map(|p| inv.apply(*p)))))
             });
-            let objects: Box<dyn Iterator<Item = (usize, &std::sync::Arc<Entity>)> + '_> = match (near, &on_screen) {
-                (Some(near), _) => Box::new(near.into_iter()),
-                (None, Some((grid, places))) => Box::new(places.iter().filter_map(|&at| Some((at, grid.entities.get(at)?)))),
-                (None, None) => Box::new(blk.entities.iter().enumerate()),
+            let objects: Box<dyn Iterator<Item = (usize, &std::sync::Arc<Entity>)>> = match near {
+                Some(near) => Box::new(near.into_iter()),
+                None => Box::new(blk.entities.iter().enumerate()),
             };
             for (at, be) in objects {
                 // A cancelled build ends the reference here, before the cull reads geometry
