@@ -1,0 +1,326 @@
+diff --git a/crates/ui-egui/src/canvas/highlight.rs b/crates/ui-egui/src/canvas/highlight.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ui-egui/src/canvas/highlight.rs
+@@ -0,0 +1,192 @@
++//! The vertex data of the selection and hover highlights ([`super::draw::draw_highlight_gpu`]).
++//!
++//! Of a large list it is made on a worker thread: a whole floor plan placed as one block has
++//! hundreds of thousands of primitives, and each list built while zooming made the highlight of it
++//! again in the frame that showed the list, a third of a second in which the window stood still.
++//! Until it is ready the one of the list before is drawn, which shows the same objects.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::{Receiver, TryRecvError};
++
++use cadcraft_geom::Vec2;
++use cadcraft_render::{DisplayList, Kind};
++
++use super::Handle;
++use crate::gpu::{MeshData, MeshSlot};
++
++/// Primitives in a list from which its highlights are made in the background.
++pub(super) const LARGE_LIST: usize = 50_000;
++
++/// A highlight last handed to the GPU, and one being made.
++#[derive(Default)]
++pub(super) struct Highlight {
++    /// The vertex data's key ([`crate::gpu::CanvasCallback::key`]).
++    pub(super) key: Option<u64>,
++    /// What it shows and how, of whichever list.
++    what: u64,
++    pub(super) slot: MeshSlot,
++    pub(super) origin: Vec2,
++    /// Its infinite lines (clipped and drawn on the CPU each frame).
++    pub(super) infinite: Vec<usize>,
++    job: Option<Job>,
++}
++
++pub(super) struct Made {
++    data: MeshData,
++    infinite: Vec<usize>,
++}
++
++/// Dropping it cancels it.
++struct Job {
++    key: u64,
++    what: u64,
++    origin: Vec2,
++    rx: Receiver<Option<Made>>,
++    cancel: Arc<AtomicBool>,
++}
++
++impl Drop for Job {
++    fn drop(&mut self) {
++        self.cancel.store(true, Ordering::Relaxed);
++    }
++}
++
++/// How the lines of a highlight are drawn.
++#[derive(Clone, Copy)]
++pub(super) struct Style {
++    pub color: [u8; 4],
++    pub width: f32,
++    pub dashed: bool,
++}
++
++impl Highlight {
++    /// Forget it.
++    pub(super) fn clear(&mut self) {
++        (self.key, self.job) = (None, None);
++        self.infinite = Vec::new();
++        if let Ok(mut slot) = self.slot.lock() {
++            *slot = None;
++        }
++    }
++
++    /// Stop making one, letting go of the list it is of.
++    pub(super) fn stop(&mut self) {
++        self.job = None;
++    }
++
++    /// The vertex origin of the one being made: the view moves on meanwhile, and one made for the
++    /// same list and objects serves as long as its origin does.
++    pub(super) fn origin_ahead(&self) -> Option<Vec2> {
++        self.job.as_ref().map(|j| j.origin)
++    }
++
++    /// Make it here and now.
++    pub(super) fn make(&mut self, key: u64, what: u64, origin: Vec2, list: &DisplayList, prims: &[usize], style: Style) {
++        self.job = None;
++        self.put(key, what, origin, made(list, prims, origin, style));
++    }
++
++    fn put(&mut self, key: u64, what: u64, origin: Vec2, made: Made) {
++        if let Ok(mut slot) = self.slot.lock() {
++            *slot = Some(made.data);
++        }
++        (self.key, self.what, self.origin, self.infinite) = (Some(key), what, origin, made.infinite);
++    }
++
++    /// Have it made in the background, and take it in once it is. Returns whether there is one to
++    /// draw meanwhile: this one, or the one before when it shows the same (`what`).
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn make_behind(
++        &mut self,
++        key: u64,
++        what: u64,
++        origin: Vec2,
++        list: &Arc<DisplayList>,
++        sel: &[Handle],
++        style: Style,
++        device: Option<&egui_wgpu::wgpu::Device>,
++        ctx: &egui::Context,
++    ) -> bool {
++        if self.job.as_ref().is_some_and(|j| j.key != key) {
++            self.job = None;
++        }
++        if let Some(job) = &self.job {
++            match job.rx.try_recv() {
++                Err(TryRecvError::Empty) => {}
++                Ok(Some(m)) => {
++                    let (key, what, origin) = (job.key, job.what, job.origin);
++                    self.job = None;
++                    self.put(key, what, origin, m);
++                    return true;
++                }
++                Ok(None) | Err(TryRecvError::Disconnected) => {
++                    // Its thread died: made here, as a small one is.
++                    let prims = prims_of(list, sel, &AtomicBool::new(false)).unwrap_or_default();
++                    self.make(key, what, origin, list, &prims, style);
++                    return true;
++                }
++            }
++        } else {
++            let (tx, rx) = std::sync::mpsc::channel();
++            let cancel = Arc::new(AtomicBool::new(false));
++            let (stop, list_there, handles, device, ctx) = (cancel.clone(), list.clone(), sel.to_vec(), device.cloned(), ctx.clone());
++            let run = move || {
++                let m = prims_of(&list_there, &handles, &stop).map(|prims| made(&list_there, &prims, origin, style));
++                // Before the window can want to change the list: held here, it would copy it.
++                drop(list_there);
++                if stop.load(Ordering::Relaxed) {
++                    return;
++                }
++                let m = m.map(|mut m| {
++                    if let Some(device) = &device {
++                        m.data.upload_now(device);
++                    }
++                    m
++                });
++                let _ = tx.send(m);
++                ctx.request_repaint();
++            };
++            if std::thread::Builder::new().name("cadcraft-highlight".into()).spawn(run).is_err() {
++                let prims = prims_of(list, sel, &AtomicBool::new(false)).unwrap_or_default();
++                self.make(key, what, origin, list, &prims, style);
++                return true;
++            }
++            self.job = Some(Job { key, what, origin, rx, cancel });
++        }
++        if self.key.is_some() && self.what == what {
++            // Places in the list it was made of.
++            self.infinite.clear();
++            return true;
++        }
++        false
++    }
++}
++
++fn made(list: &DisplayList, prims: &[usize], origin: Vec2, style: Style) -> Made {
++    let data = crate::gpu::build_highlight_mesh(list, prims, origin, style.color, style.width, style.dashed);
++    let infinite = prims.iter().copied().filter(|&i| list.prims.get(i).is_some_and(|p| matches!(p.kind, Kind::Infinite { .. }))).collect();
++    Made { data, infinite }
++}
++
++/// The primitives of `sel` in `list`; `None` once cancelled.
++fn prims_of(list: &DisplayList, sel: &[Handle], cancel: &AtomicBool) -> Option<Vec<usize>> {
++    let sel: std::collections::HashSet<Handle> = sel.iter().copied().collect();
++    let mut out = Vec::new();
++    // The primitives of an object follow each other.
++    let mut last = None;
++    for (i, p) in list.prims.iter().enumerate() {
++        if i % 65_536 == 0 && cancel.load(Ordering::Relaxed) {
++            return None;
++        }
++        let wanted = match last {
++            Some((h, wanted)) if h == p.handle => wanted,
++            _ => sel.contains(&p.handle),
++        };
++        last = Some((p.handle, wanted));
++        if wanted {
++            out.push(i);
++        }
++    }
++    Some(out)
++}
+diff --git a/crates/ui-egui/src/canvas/hover_pick.rs b/crates/ui-egui/src/canvas/hover_pick.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ui-egui/src/canvas/hover_pick.rs
+@@ -0,0 +1,124 @@
++//! The object under a resting pointer, looked for in the background where that can take long.
++//!
++//! The first pick in a drawing measures what its large blocks draw, and one at a new zoom their
++//! texts again, which the engine then keeps for the picks after it. In a plan placed as one block
++//! that is a second or two in which the window stood still, on the first move of the mouse. So in
++//! a drawing with many objects in blocks, a pick for which nothing is kept yet runs on a worker
++//! thread, started as soon as the drawing is shown, and nothing is highlighted until it is done.
++
++use std::collections::VecDeque;
++use std::sync::Arc;
++use std::sync::mpsc::{Receiver, TryRecvError};
++
++use cadcraft_doc::{Block, Drawing, Handle, Space};
++use cadcraft_geom::Vec2;
++
++/// Objects in block definitions from which a drawing's first picks run in the background.
++const MANY: usize = 20_000;
++/// The kinds of pick remembered as prepared: a few zoom levels of a few drawings.
++const REMEMBERED: usize = 32;
++
++/// What a pick asks.
++pub(super) struct Ask<'a> {
++    pub uid: u64,
++    pub revision: u64,
++    pub doc: Arc<Drawing>,
++    pub space: Space,
++    pub frozen: &'a [String],
++    pub at: Vec2,
++    pub aperture: f64,
++}
++
++#[derive(Default)]
++pub(super) struct HoverPick {
++    /// Drawing and revision last asked about, and whether it has [`MANY`] objects in its blocks.
++    many: Option<((u64, u64), bool)>,
++    prepared: VecDeque<u64>,
++    job: Option<(u64, Receiver<()>)>,
++}
++
++impl HoverPick {
++    /// What is under the pointer, or `None` while that is being prepared: `ctx` is asked for a frame
++    /// when it is, to ask again.
++    pub(super) fn pick(&mut self, ask: Ask<'_>, ctx: &egui::Context) -> Option<Option<Handle>> {
++        self.ready(&ask, ctx).then(|| cadcraft_engine::select::pick_in(&ask.doc, &ask.space, ask.frozen, ask.at, ask.aperture))
++    }
++
++    /// Whether nothing has been asked yet of the drawing `uid`.
++    pub(super) fn is_new(&self, uid: u64) -> bool {
++        self.many.is_none_or(|((of, _), _)| of != uid)
++    }
++
++    /// Whether a pick like `ask` is quick now; prepares it in the background when not.
++    pub(super) fn ready(&mut self, ask: &Ask<'_>, ctx: &egui::Context) -> bool {
++        if cfg!(target_arch = "wasm32") {
++            return true;
++        }
++        let drawing = (ask.uid, ask.revision);
++        let many = match self.many {
++            Some((of, many)) if of == drawing => many,
++            _ => {
++                let mut left = MANY;
++                let many = ask.doc.blocks.values().any(|b: &Arc<Block>| {
++                    left = left.saturating_sub(b.entities.len());
++                    left == 0
++                });
++                self.many = Some((drawing, many));
++                many
++            }
++        };
++        if !many {
++            return true;
++        }
++        let key = {
++            use std::hash::{Hash, Hasher};
++            let mut h = std::collections::hash_map::DefaultHasher::new();
++            // What is kept serves every pick with an aperture up to twice this one.
++            let band = ask.aperture.max(f64::MIN_POSITIVE).to_bits() >> 52;
++            (drawing, Arc::as_ptr(&ask.doc) as usize, ask.frozen, band, super::list::font_generation()).hash(&mut h);
++            format!("{:?}", ask.space).hash(&mut h);
++            h.finish()
++        };
++        if self.prepared.contains(&key) {
++            return true;
++        }
++        if let Some((of, done)) = &self.job {
++            match done.try_recv() {
++                Err(TryRecvError::Empty) if *of == key => return false,
++                // Of another zoom or drawing: one at a time, the next starts when it ends.
++                Err(TryRecvError::Empty) => {
++                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
++                    return false;
++                }
++                // Done, or its thread died: then the pick is made here, as it was before.
++                Ok(()) | Err(TryRecvError::Disconnected) => {
++                    let of = *of;
++                    self.job = None;
++                    self.prepared.push_back(of);
++                    if self.prepared.len() > REMEMBERED {
++                        self.prepared.pop_front();
++                    }
++                    if of == key {
++                        return true;
++                    }
++                }
++            }
++        }
++        let (tx, rx) = std::sync::mpsc::channel();
++        let (doc, space, frozen, at, aperture, ctx) = (ask.doc.clone(), ask.space.clone(), ask.frozen.to_vec(), ask.at, ask.aperture, ctx.clone());
++        let run = move || {
++            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cadcraft_engine::select::pick_in(&doc, &space, &frozen, at, aperture)));
++            // Let go of the drawing before the window can edit it: held here, that would copy it.
++            drop(doc);
++            let _ = tx.send(());
++            ctx.request_repaint();
++        };
++        match std::thread::Builder::new().name("cadcraft-hover".into()).spawn(run) {
++            Ok(_) => {
++                self.job = Some((key, rx));
++                false
++            }
++            Err(_) => true,
++        }
++    }
++}
