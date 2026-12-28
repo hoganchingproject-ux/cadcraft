@@ -37,6 +37,9 @@ jobs:
           # Moving the cursor over a whole plan overlaid as one block.
           git fetch -q https://github.com/hoganchingproject-ux/cadcraft perf/block-boxes-dims
           git merge -q --no-edit FETCH_HEAD
+          # Zooming out shows the whole drawing at once; all blocks renamed in one go.
+          git show "$GITHUB_SHA:.github/trial/ui.patch" | git apply -
+          git show "$GITHUB_SHA:.github/trial/engine.patch" | git apply -
           git log --oneline -1
       - uses: actions/cache@v4
         with:
