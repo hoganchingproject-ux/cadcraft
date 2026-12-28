@@ -40,6 +40,11 @@ jobs:
           # Zooming out shows the whole drawing at once; all blocks renamed in one go.
           git show "$GITHUB_SHA:.github/trial/ui.patch" | git apply --ignore-whitespace -
           git show "$GITHUB_SHA:.github/trial/engine.patch" | git apply --ignore-whitespace -
+          # Highlights and picks in the background, smaller objects.
+          for p in memory smooth1 smooth2; do
+            git show "$GITHUB_SHA:.github/trial/$p.patch" > "$RUNNER_TEMP/$p.patch"
+            git apply --ignore-whitespace "$RUNNER_TEMP/$p.patch"
+          done
           git log --oneline -1
       - uses: actions/cache@v4
         with:
