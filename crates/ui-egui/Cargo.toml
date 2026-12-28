@@ -36,9 +36,12 @@ chrono = { workspace = true }
 image = { workspace = true }
 web-time = { workspace = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# arboard has no Android backend.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 # The picture on the system clipboard when it also holds text (cells copied in a spreadsheet).
 arboard = { workspace = true, features = ["image-data"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-update = { workspace = true }
 # Agents in the open window: the agent link host and the Agents page of Options.
 craft-automation = { workspace = true, features = ["ui", "agents"] }
