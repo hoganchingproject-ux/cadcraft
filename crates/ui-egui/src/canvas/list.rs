@@ -97,6 +97,53 @@ pub(super) fn font_generation() -> u64 {
     cadcraft_fonts::ttf::generation().wrapping_add(cadcraft_fonts::shx::generation() << 32)
 }
 
+/// How much finer than the zoom needs a list is built. It stays on screen while the view is zoomed
+/// in and the next one is built in the background: with only the detail of its own zoom, letters
+/// lost their shape and arcs their roundness until that one was there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Ahead {
+    pub(super) curves: f64,
+    pub(super) text: f64,
+}
+
+impl Ahead {
+    pub(super) const NONE: Ahead = Ahead { curves: 1.0, text: 1.0 };
+    /// Letters are as fine as three doublings of the zoom later. An arc needs only twice the chords
+    /// to stand two doublings.
+    const GPU: Ahead = Ahead { curves: 4.0, text: 8.0 };
+    /// The most fill vertices a list may have and the next one still be built ahead (144 MB on the
+    /// GPU): drawings of whole pages of text have enough of them as it is.
+    const MAX_FILL_VERTICES: usize = 12_000_000;
+
+    /// For the next list of drawing `uid`. The CPU canvas and the browser, which builds while the
+    /// page waits, stay with what the zoom needs.
+    pub(super) fn of(c: &super::CanvasState, uid: u64) -> Ahead {
+        if c.gpu.is_none() || cfg!(target_arch = "wasm32") || c.no_ahead == Some(uid) { Ahead::NONE } else { Ahead::GPU }
+    }
+
+    /// Hatches with too many edges to fill at the finer tolerance get the one they had.
+    pub(super) fn hatches(self) -> &'static [f64] {
+        if self == Ahead::NONE { &[] } else { &[Ahead::GPU.curves] }
+    }
+
+    /// Ask for this much with `opts`, where the zoom needs `tolerance`.
+    pub(super) fn set(self, opts: &mut cadcraft_render::Options, tolerance: f64) {
+        (opts.tolerance, opts.text_detail, opts.coarser_hatches) = (tolerance / self.curves, self.text, self.hatches());
+    }
+}
+
+impl super::CanvasState {
+    /// Look at `list`, just built with `opts` for drawing `uid`: when building it ahead took a lot,
+    /// the next ones aren't. Returns whether it is also incomplete, and has to be built again.
+    pub(super) fn too_much_ahead(&mut self, uid: u64, opts: &cadcraft_render::Options, list: &DisplayList) -> bool {
+        if opts.text_detail <= 1.0 || !(list.truncated || list.tris.len() > Ahead::MAX_FILL_VERTICES) {
+            return false;
+        }
+        self.no_ahead = Some(uid);
+        list.truncated
+    }
+}
+
 pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], ctx: &egui::Context) {
     let px = 1.0 / xf.scale;
     let fonts = font_generation();
@@ -138,9 +185,12 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
             rebuild::Poll::Pending => {}
             rebuild::Poll::Done(built) => {
                 let (job_key, opts) = (job.key, job.opts.clone());
-                let (window, of) = (opts.view, BuiltOf::of(st, opts));
+                let (window, opts_built) = (opts.view, opts.clone());
+                let of = BuiltOf::of(st, opts);
                 app.canvas.job = None;
-                if app.canvas.list.is_some() && same_content(&job_key, &key) {
+                // What was cut to stay within the limits is built again below, with less detail.
+                let cut = app.canvas.too_much_ahead(job_key.0, &opts_built, &built.list);
+                if !cut && app.canvas.list.is_some() && same_content(&job_key, &key) {
                     app.canvas.install(job_key, window, *built);
                     app.canvas.built_of = of;
                 }
@@ -167,12 +217,14 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
     // dropping it cancels it.
     app.canvas.job = None;
     let t0 = crate::now_ms();
-    let opts = cadcraft_render::Options {
-        tolerance: 2f64.powi(band(px)) * 0.5,
-        coarser_hatches: &[],
+    let ahead = Ahead::of(&app.canvas, st.uid);
+    let mut opts = cadcraft_render::Options {
+        tolerance: 2f64.powi(band(px)) * 0.5 / ahead.curves,
+        coarser_hatches: ahead.hatches(),
         // Two pixels at the band's finest zoom: the list serves every zoom in the band, so its
         // level of detail must hold at the finest one.
         min_dash: 2f64.powi(lod_band) * 2.0,
+        text_detail: ahead.text,
         text: true,
         linetypes: true,
         fill: true,
@@ -206,7 +258,12 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
         }
     }
     let space = st.space.clone();
-    app.canvas.list = Some(cadcraft_render::build(&st.doc, &space, &opts));
+    let mut list = cadcraft_render::build(&st.doc, &space, &opts);
+    if app.canvas.too_much_ahead(st.uid, &opts, &list) {
+        Ahead::NONE.set(&mut opts, 2f64.powi(band(px)) * 0.5);
+        list = cadcraft_render::build(&st.doc, &space, &opts);
+    }
+    app.canvas.list = Some(list);
     app.canvas.key = key;
     app.canvas.window = opts.view;
     app.canvas.built_of = BuiltOf::of(st, opts);
