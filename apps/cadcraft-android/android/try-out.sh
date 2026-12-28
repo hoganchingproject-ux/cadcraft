@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Install the viewer on an emulated phone, open a drawing, and keep screenshots and the log:
-# try-out.sh APP.apk DRAWING OUT_DIR. Fails if the app stops. Needs the Android SDK and KVM.
+# Install the viewer on an emulated phone, open a drawing as DWG and as DXF, and keep screenshots
+# and the log: try-out.sh APP.apk DRAWING.dxf OUT_DIR. Fails if one does not open or the app stops. Needs the Android SDK and KVM.
 set -euo pipefail
-apk=$1; drawing=$2; out=$3
+apk=$1; dxf=$2; out=$3; here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 sdk=$ANDROID_HOME; PATH=$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH
 image="system-images;android-34;google_apis;x86_64"
@@ -23,11 +23,19 @@ shot() { sleep "${2:-3}"; adb exec-out screencap -p >"$out/$1.png"; echo "$1: $(
 adb shell am start -W -n $app/.MainActivity
 shot 1-start 15
 # A place the app can read, as the file picker would have handed it over.
-name=$(basename "$drawing"); dir=/data/data/$app/files
-adb shell mkdir -p $dir; adb push "$drawing" "$dir/$name"
+name=$(basename "$dxf" .dxf).dwg; dir=/data/data/$app/files; tmp=/data/local/tmp
+worker=$(adb shell "find /data/app -name libdwg_worker.so" | tr -d '\r')
+python3 "$here/dwg-of.py" request "$dxf" /tmp/request; adb push /tmp/request $tmp/request
+adb shell "$worker --dwg-worker <$tmp/request >$tmp/reply"; adb pull $tmp/reply /tmp/reply
+python3 "$here/dwg-of.py" reply /tmp/reply "/tmp/$name"
+adb shell mkdir -p $dir; adb push "/tmp/$name" "$dir/$name"; adb push "$dxf" "$dir/plan.dxf"
+opened() {
+    adb logcat -d | grep -F "opened $1" >/dev/null || { echo "$1 did not open"; exit 1; }
+}
 adb shell "chown -R \$(stat -c %u:%g /data/data/$app) $dir && restorecon -R $dir"
 adb shell am start -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/$name"
 shot 2-opened 15
+opened "$name"
 read -r w h < <(adb shell wm size | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')
 adb shell input swipe $((w / 2)) $((h / 2)) $((w / 4)) $((h / 3)) 400
 shot 3-moved
@@ -45,4 +53,8 @@ adb shell am force-stop $app
 adb shell "cp $dir/$name $dir/item7 && chown \$(stat -c %u:%g /data/data/$app) $dir/item7 && restorecon $dir/item7"
 adb shell am start -W -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/item7"
 shot 5-opened-by-another-app 15
+opened item7
+adb shell am start -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/plan.dxf"
+shot 6-dxf 15
+opened plan.dxf
 adb shell pidof $app >/dev/null
