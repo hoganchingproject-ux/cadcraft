@@ -74,16 +74,12 @@ fn pick(app: &AndroidApp) -> jni::errors::Result<()> {
     })
 }
 
-/// Where Android unpacked the DWG reader (`dwg_worker.rs`).
-#[allow(unsafe_code)] // The virtual machine and the activity arrive as raw pointers.
-fn worker(app: &AndroidApp) -> jni::errors::Result<String> {
-    // SAFETY: as in `pick`.
-    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
-    vm.attach_current_thread(|env| {
-        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
-        let path = env.call_method(&activity, jni_str!("worker"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-        env.cast_local::<JString>(path)?.try_to_string(env)
-    })
+/// Where Android unpacked the DWG reader (`dwg_worker.rs`): beside this library, whose place the
+/// process's own memory map tells.
+fn worker() -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let library = maps.lines().find_map(|l| l.find('/').and_then(|at| l.get(at..)).filter(|p| p.ends_with("/libcadcraft_android.so")))?;
+    Some(PathBuf::from(library).with_file_name("libdwg_worker.so")).filter(|p| p.is_file())
 }
 
 struct Shell(CadApp);
@@ -129,9 +125,9 @@ fn create(cc: &eframe::CreationContext<'_>, android: AndroidApp) -> Shell {
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("cadcraft"));
-    match worker(&android) {
-        Ok(path) => dwg_worker::use_worker(path.into(), vec![dwg_worker::WORKER_ARG.into()]),
-        Err(e) => log::error!("the DWG reader was not found: {e}"),
+    match worker() {
+        Some(path) => dwg_worker::use_worker(path, vec![dwg_worker::WORKER_ARG.into()]),
+        None => log::error!("the DWG reader was not found"),
     }
     cadcraft_engine::cmd::file::set_io(cadcraft_engine::cmd::file::IoHooks {
         read: |b, name| cadcraft_io::read(b, name).map_err(|e| e.to_string()),
