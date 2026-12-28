@@ -102,6 +102,7 @@ mod toolsets_gear;
 mod toolsets_parametric;
 mod typed_open;
 mod typed_window_rubber_band;
+mod viewer;
 mod viewport_double_click_selection;
 mod viewport_frozen_grips;
 mod workspace_focus;
