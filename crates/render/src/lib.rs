@@ -815,7 +815,7 @@ impl<'a> Builder<'a> {
         let fill = self.opts.fill && ctx.d.header.i64("TEXTFILL", 1) != 0;
         // Plots note which filled outlines are font glyphs (see `DisplayList::texts`).
         let mut text = sh.text.iter().peekable();
-        let pixel = if self.plotting { 0.0 } else { self.opts.min_dash * 0.5 };
+        let pixel = if self.plotting { 0.0 } else { self.opts.min_dash * 0.5 / self.opts.text_detail.max(1.0) };
         // On screen, glyphs outside the area being looked at are left out, as hatch patterns
         // are: a text-heavy drawing zoomed in otherwise filled every glyph of every text at the
         // detail of that zoom (tens of millions of triangles, drawn every frame), and the canvas
