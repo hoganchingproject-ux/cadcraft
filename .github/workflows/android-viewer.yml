@@ -17,6 +17,11 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-linux-android, name: CADCraft-Viewer }
+          - { target: x86_64-linux-android, name: emulator-apk }
     env:
       ANDROID_KEYSTORE: ${{ github.workspace }}/.keystore/viewer.keystore
     steps:
@@ -36,17 +41,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/*/release
-          key: android-viewer-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: android-viewer-${{ hashFiles('Cargo.lock') }}-
+          key: android-viewer-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: android-viewer-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
       - name: Rust targets
-        run: rustup toolchain install stable --profile minimal --target aarch64-linux-android,x86_64-linux-android && rustup default stable
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - name: Build
         env:
           VERSION_CODE: ${{ github.run_number }}
         run: |
           mkdir -p .keystore
-          bash apps/cadcraft-android/android/build-apk.sh out/CADCraft-Viewer.apk aarch64-linux-android
-          bash apps/cadcraft-android/android/build-apk.sh out/emulator.apk x86_64-linux-android
+          bash apps/cadcraft-android/android/build-apk.sh out/${{ matrix.name }}.apk ${{ matrix.target }}
       # Also after a failure: what is compiled need not be compiled again.
       - uses: actions/cache/save@v4
         if: always()
@@ -55,17 +59,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/*/release
-          key: android-viewer-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: android-viewer-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - uses: actions/upload-artifact@v4
         with:
-          name: CADCraft-Viewer
-          path: out/CADCraft-Viewer.apk
+          name: ${{ matrix.name }}
+          path: out/${{ matrix.name }}.apk
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: emulator-apk
-          path: out/emulator.apk
-          retention-days: 3
 
   try-out:
     needs: apk
@@ -79,7 +78,7 @@ jobs:
         with:
           name: emulator-apk
       - name: Open a drawing on an emulated phone
-        run: bash apps/cadcraft-android/android/try-out.sh emulator.apk examples/apartment.dxf shots
+        run: bash apps/cadcraft-android/android/try-out.sh emulator-apk.apk examples/apartment.dxf shots
       - uses: actions/upload-artifact@v4
         if: always()
         with:
