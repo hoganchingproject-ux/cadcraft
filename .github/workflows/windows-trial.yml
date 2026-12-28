@@ -1,0 +1,77 @@
+# A Windows build to try fixes together that wait upstream: not a release.
+name: Windows trial
+
+on:
+  push:
+    branches: [windows-trial]
+    paths: [.github/workflows/windows-trial.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Put the fixes together
+        run: |
+          git config user.name trial; git config user.email trial@example.invalid
+          git config core.autocrlf false
+          # What it is based on: the latest main, with letters built finer ahead of the zoom.
+          git fetch -q https://github.com/hoganchingproject-ux/cadcraft perf/text-ahead
+          git checkout -q -f --detach FETCH_HEAD
+          # storytold/cadcraft#2691, with main merged in by ArchMatBar.
+          git fetch -q https://github.com/ArchMatBar/cadcraft fix/canvas-msaa-merge-main
+          git merge -q --no-edit 4a0cb3d61
+          # storytold/cadcraft#2692, with main merged in.
+          git fetch -q https://github.com/hoganchingproject-ux/cadcraft merge-2692-main
+          git merge -q --no-edit 08ee745b2
+          git log --oneline -1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: windows-trial-${{ github.sha }}
+          restore-keys: windows-trial-
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo build --release --locked -p cadcraft
+          mkdir out && cp target/release/cadcraft.exe LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CadCraft-trial
+          path: out
+          if-no-files-found: error
+      - name: Start it
+        shell: pwsh
+        run: |
+          mkdir shots | Out-Null
+          $env:RUST_LOG = "info"
+          $p = Start-Process out/cadcraft.exe -ArgumentList (Resolve-Path examples/apartment.dxf) -PassThru -WindowStyle Maximized -RedirectStandardError shots/err.txt -RedirectStandardOutput shots/out.txt
+          Start-Sleep 45
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size)
+          $i.Save((Join-Path (Get-Location) shots/start.png))
+          if ($p.HasExited) { Get-Content shots/err.txt -Tail 60; throw "it stopped: $($p.ExitCode)" }
+          Stop-Process -Id $p.Id
+          Get-Content shots/err.txt -Tail 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start
+          path: shots
