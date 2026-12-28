@@ -121,12 +121,24 @@ pub(super) fn dashed_path(clip: Rect, pts: &[Pos2], along: f64, stroke: Stroke, 
 
 /// Draw a display list.
 pub(crate) fn draw_list(p: &egui::Painter, xf: &Xf, list: &DisplayList, bg: Rgb, weights: Weights) {
-    let vis = xf.world_bounds();
     super::images::draw(p, xf, list);
-    let mut shapes: Vec<Shape> = Vec::with_capacity(list.prims.len());
+    draw_prims(p, xf, list, list.prims.iter(), bg, weights);
+}
+
+/// Draw `prims` of a display list (without its images).
+pub(super) fn draw_prims<'a>(
+    p: &egui::Painter,
+    xf: &Xf,
+    list: &DisplayList,
+    prims: impl Iterator<Item = &'a cadcraft_render::DPrim>,
+    bg: Rgb,
+    weights: Weights,
+) {
+    let vis = xf.world_bounds();
+    let mut shapes: Vec<Shape> = Vec::new();
     let px = 1.0 / xf.scale;
     let ppp = p.ctx().pixels_per_point();
-    for prim in &list.prims {
+    for prim in prims {
         let col = prim_color32(prim, bg);
         let pts = list.points(prim);
         match prim.kind {
