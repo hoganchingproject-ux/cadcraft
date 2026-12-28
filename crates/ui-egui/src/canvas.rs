@@ -123,6 +123,8 @@ pub struct CanvasState {
     /// A rebuild for a new view running on a worker thread (see [`rebuild`]); `list` is drawn
     /// meanwhile.
     job: Option<rebuild::Job>,
+    /// The drawing whose lists get too large when built ahead of the zoom ([`list::Ahead`]).
+    no_ahead: Option<u64>,
     /// Bumped whenever `list` is rebuilt (identifies it for [`PrimIndex`]).
     list_gen: u64,
     prim_index: PrimIndex,
