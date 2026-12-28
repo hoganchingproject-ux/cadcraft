@@ -3,10 +3,13 @@ package org.cadcraft.viewer;
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Process;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -25,6 +28,9 @@ import java.util.Locale;
 public final class MainActivity extends NativeActivity {
     private static final int PICK = 1;
 
+    /** A drawing is being copied into the cache. */
+    private volatile boolean copying;
+
     static {
         // NativeActivity loads it too, but only after a first intent may have arrived.
         System.loadLibrary("cadcraft_android");
@@ -37,9 +43,37 @@ public final class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (state == null) {
-            view(getIntent());
+        Intent intent = getIntent();
+        SharedPreferences kept = getPreferences(MODE_PRIVATE);
+        // Android starts a process that ended again with the intent it first had. One that was
+        // seen to is not opened again: a drawing too large for the phone would end it forever.
+        String asked = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, 0) + " " + getTaskId() + " "
+                + intent.getAction() + " " + intent.getDataString();
+        boolean seen = asked.equals(kept.getString("asked", null));
+        boolean back = state != null || kept.getBoolean("again", false)
+                || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        String drawing = back ? kept.getString("drawing", null) : null;
+        kept.edit().putString("asked", asked).putString("drawing", drawing).remove("again").commit();
+        if (drawing != null && new File(drawing).isFile()) {
+            opened(drawing);
+        } else if (!seen) {
+            view(intent);
         }
+    }
+
+    /**
+     * Ends the process. The library's event loop runs once in one and does not end with the
+     * activity, for which `NativeActivity` would wait forever. If Android only wants the activity
+     * made anew (a new system theme, an update), it starts a new process (`stateNotNeeded`).
+     */
+    @Override
+    protected void onDestroy() {
+        if (!isFinishing()) {
+            SharedPreferences.Editor kept = getPreferences(MODE_PRIVATE).edit().putBoolean("again", true);
+            // A drawing still being copied has to be asked for again.
+            (copying ? kept.remove("asked") : kept).commit();
+        }
+        Process.killProcess(Process.myPid());
     }
 
     @Override
@@ -85,12 +119,19 @@ public final class MainActivity extends NativeActivity {
         if (uri == null) {
             return;
         }
+        copying = true;
+        // The copy takes the last one's place.
+        getPreferences(MODE_PRIVATE).edit().remove("drawing").commit();
         // A drawing in the cloud may take a while.
         new Thread(() -> {
             try {
-                opened(copy(uri).getPath());
+                String drawing = copy(uri).getPath();
+                getPreferences(MODE_PRIVATE).edit().putString("drawing", drawing).commit();
+                opened(drawing);
             } catch (IOException | RuntimeException e) {
                 failed("The file could not be read: " + e.getMessage());
+            } finally {
+                copying = false;
             }
         }, "cadcraft-copy").start();
     }
