@@ -21,6 +21,7 @@ mod dyn_boxes;
 mod grid;
 mod grips;
 mod hover_details;
+pub(crate) mod lens;
 mod list;
 mod pick;
 mod press;
