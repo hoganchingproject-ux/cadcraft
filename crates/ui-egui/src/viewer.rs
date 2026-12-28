@@ -5,7 +5,7 @@
 //! egui: [`Viewer::take_input`] takes them out of the frame's input and turns them into pans,
 //! zooms and points, so a finger draws no selection window. Nothing here saves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
@@ -33,6 +33,8 @@ const DOUBLE_SLOP: f32 = 32.0;
 const LENS: f32 = 132.0;
 const LENS_UP: f32 = 56.0;
 const LENS_ZOOM: f64 = 3.0;
+/// The width of the screen a drawing was saved on, over its height.
+const SAVED_ASPECT: f64 = 1.6;
 /// How long a message stays (milliseconds).
 const MESSAGE_MS: f64 = 5000.0;
 
@@ -111,6 +113,10 @@ pub struct Viewer {
     over: Vec<Rect>,
     /// The drawing and the layout what follows belongs to.
     shown: Option<(u64, String)>,
+    /// What was on the screen before, and whether what is there now is new: its view is still to be
+    /// made to fit.
+    seen: BTreeSet<(u64, String)>,
+    fresh: bool,
     first: Option<End>,
     pub measured: Option<Measured>,
     /// What the tapped object is.
@@ -377,8 +383,26 @@ fn follow_drawing(app: &mut CadApp) {
         app.session.cancel();
         if let Some(v) = &mut app.viewer {
             v.clear();
+            v.fresh = shown.as_ref().is_some_and(|s| v.seen.insert(s.clone()));
             v.shown = shown;
         }
+    }
+}
+
+/// A drawing or a layout just opened: a sheet is shown whole, and of the model as much as the view
+/// it was saved with showed on a wide screen. (Not all of the model: one stray object far away
+/// would leave nothing to be seen.)
+fn first_view(app: &mut CadApp, area: Rect) {
+    if !app.viewer.as_mut().is_some_and(|v| std::mem::take(&mut v.fresh)) {
+        return;
+    }
+    let Ok(st) = app.session.state_mut() else { return };
+    if st.space == cadcraft_doc::Space::Model {
+        let v = st.view();
+        let narrower = SAVED_ASPECT * f64::from(area.height() / area.width().max(1.0));
+        st.set_view_quiet(cadcraft_engine::View { height: v.height * narrower.max(1.0), ..v });
+    } else {
+        fit(app);
     }
 }
 
@@ -424,6 +448,7 @@ pub(crate) fn draw(app: &mut CadApp, ui: &mut egui::Ui) {
         let area = ui.available_rect_before_wrap();
         act(app, area);
         canvas::show(app, ui);
+        first_view(app, area);
         marks(app, ui, area);
         Some(area)
     });
