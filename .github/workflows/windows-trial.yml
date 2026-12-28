@@ -34,6 +34,9 @@ jobs:
           # storytold/cadcraft#2692, with main merged in.
           git fetch -q https://github.com/hoganchingproject-ux/cadcraft merge-2692-main
           git merge -q --no-edit 08ee745b2
+          # Moving the cursor over a whole plan overlaid as one block.
+          git fetch -q https://github.com/hoganchingproject-ux/cadcraft perf/block-boxes-dims
+          git merge -q --no-edit FETCH_HEAD
           git log --oneline -1
       - uses: actions/cache@v4
         with:
