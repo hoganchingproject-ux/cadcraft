@@ -37,11 +37,14 @@ for target in "${targets[@]}"; do
     export "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
     (cd "$root" && cargo build --locked --release -p cadcraft-android --target "$target")
     mkdir -p "$work/apk/lib/$abi"
-    "$bin/llvm-strip" -o "$work/apk/lib/$abi/libcadcraft_android.so" "${CARGO_TARGET_DIR:-$root/target}/$target/release/libcadcraft_android.so"
+    built=${CARGO_TARGET_DIR:-$root/target}/$target/release
+    "$bin/llvm-strip" -o "$work/apk/lib/$abi/libcadcraft_android.so" "$built/libcadcraft_android.so"
+    # A program, under a library's name: Android unpacks nothing else.
+    "$bin/llvm-strip" -o "$work/apk/lib/$abi/libdwg_worker.so" "$built/dwg_worker"
 done
 
-# Libraries are stored, not packed: Android maps them from the APK.
-(cd "$work/apk" && zip -q "$work/base.apk" classes.dex && zip -q -0 -r "$work/base.apk" lib)
+# Android unpacks the libraries (`extractNativeLibs`), so they are packed here.
+(cd "$work/apk" && zip -q -r "$work/base.apk" classes.dex lib)
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
 [ -f "$key" ] || keytool -genkeypair -keystore "$key" -alias viewer -storepass android -keypass android \
     -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=CADCraft Viewer test build"
