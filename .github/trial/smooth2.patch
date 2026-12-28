@@ -1,0 +1,357 @@
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -22,3 +22,5 @@ mod grid;
+ mod grips;
++mod highlight;
+ mod hover_details;
++mod hover_pick;
+ mod list;
+@@ -110,3 +112,3 @@ fn same_content(a: &ListKey, b: &ListKey) -> bool {
+ pub struct CanvasState {
+-    pub list: Option<DisplayList>,
++    pub list: Option<std::sync::Arc<DisplayList>>,
+     /// AREA's fixed selected-edge validation, reused across cursor movements.
+@@ -148,12 +150,7 @@ pub struct CanvasState {
+     /// The selection highlight on the GPU (see [`draw_highlight_gpu`]).
+-    hl_key: Option<u64>,
+-    hl_slot: crate::gpu::MeshSlot,
+-    hl_origin: Vec2,
+-    /// Selected infinite lines (clipped and drawn on the CPU each frame).
+-    hl_infinite: Vec<usize>,
+-    /// The model-space hover highlight on the GPU, as `hl_*` for the selection.
+-    hover_hl_key: Option<u64>,
+-    hover_hl_slot: crate::gpu::MeshSlot,
+-    hover_hl_origin: Vec2,
+-    hover_hl_infinite: Vec<usize>,
++    hl: highlight::Highlight,
++    /// The model-space hover highlight on the GPU, as `hl` for the selection.
++    hover_hl: highlight::Highlight,
++    /// Finds what is under the pointer (see [`hover_pick`]).
++    hover_pick: hover_pick::HoverPick,
+     /// The selection and hover highlights inside the active MSPACE viewport (see [`VpHighlight`]).
+@@ -310,4 +307,4 @@ impl CanvasState {
+             viewport_origin: self.vp.mesh_origin,
+-            highlight_key: self.hl_key,
+-            highlight_origin: self.hl_origin,
++            highlight_key: self.hl.key,
++            highlight_origin: self.hl.origin,
+         }
+@@ -326,4 +323,4 @@ impl CanvasState {
+         self.infinite = Vec::new();
+-        self.hl_infinite = Vec::new();
+-        self.hover_hl_infinite = Vec::new();
++        self.hl.clear();
++        self.hover_hl.clear();
+         self.vp.clear();
+@@ -334,4 +331,4 @@ impl CanvasState {
+         self.only.clear();
+-        (self.mesh_key, self.drag_key, self.hl_key, self.hover_hl_key) = (None, None, None, None);
+-        for slot in [&self.mesh_slot, &self.drag_slot, &self.hl_slot, &self.hover_hl_slot] {
++        (self.mesh_key, self.drag_key) = (None, None);
++        for slot in [&self.mesh_slot, &self.drag_slot] {
+             if let Ok(mut slot) = slot.lock() {
+@@ -346,5 +343,5 @@ impl CanvasState {
+     /// Put a finished background build in place, with its GPU vertex data when it has some.
+-    fn install(&mut self, key: ListKey, window: Option<Bounds2>, built: rebuild::Built) {
++    fn install(&mut self, key: ListKey, window: Option<Bounds2>, list: std::sync::Arc<DisplayList>, build_ms: f64, mesh: Option<rebuild::BuiltMesh>) {
+         self.list_gen = self.list_gen.wrapping_add(1);
+-        if let Some(m) = built.mesh {
++        if let Some(m) = mesh {
+             if let Ok(mut slot) = self.mesh_slot.lock() {
+@@ -357,6 +354,6 @@ impl CanvasState {
+         }
+-        self.list = Some(built.list);
++        self.list = Some(list);
+         self.key = key;
+         self.window = window;
+-        self.build_ms = built.build_ms;
++        self.build_ms = build_ms;
+     }
+@@ -676,5 +673,16 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                     let stencil = if masked { crate::gpu::Stencil::Inside } else { crate::gpu::Stencil::Off };
+-                    let hl = (&mut c.hl_key, &c.hl_slot, &mut c.hl_origin, &mut c.hl_infinite);
+-                    draw_highlight_gpu(&clipped, &xf, list, list_id, all, sel, t.selection, look, hl, stencil, crate::gpu::LAYER_HIGHLIGHT);
+-                    draw_highlight(&clipped, &xf, list, &c.hl_infinite, t.selection, look);
++                    draw_highlight_gpu(
++                        &clipped,
++                        &xf,
++                        (list, None),
++                        list_id,
++                        all,
++                        sel,
++                        t.selection,
++                        look,
++                        &mut c.hl,
++                        stencil,
++                        crate::gpu::LAYER_HIGHLIGHT,
++                    );
++                    draw_highlight(&clipped, &xf, list, &c.hl.infinite, t.selection, look);
+                 } else {
+@@ -684,20 +692,4 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+         }
+-    } else if let CanvasState {
+-        list: Some(list),
+-        list_gen,
+-        prim_index,
+-        hover,
+-        hover_part,
+-        gpu,
+-        hl_key,
+-        hl_slot,
+-        hl_origin,
+-        hl_infinite,
+-        hover_hl_key,
+-        hover_hl_slot,
+-        hover_hl_origin,
+-        hover_hl_infinite,
+-        anno_others,
+-        ..
+-    } = &mut app.canvas
++    } else if let CanvasState { list: Some(list), list_gen, prim_index, hover, hover_part, gpu, gpu_device, hl, hover_hl, anno_others, .. } =
++        &mut app.canvas
+     {
+@@ -709,3 +701,2 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+             if gpu.is_some() {
+-                let hl = (hover_hl_key, &*hover_hl_slot, hover_hl_origin, &mut *hover_hl_infinite);
+                 let prims = || prim_index.prims(*list_gen, list, &[h]);
+@@ -714,3 +705,3 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                     &xf,
+-                    list,
++                    (list, Some((list, gpu_device.as_ref()))),
+                     *list_gen,
+@@ -720,3 +711,3 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                     preview_look,
+-                    hl,
++                    hover_hl,
+                     crate::gpu::Stencil::Off,
+@@ -724,3 +715,3 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                 );
+-                draw_highlight(painter, &xf, list, hover_hl_infinite, t.hover, preview_look);
++                draw_highlight(painter, &xf, list, &hover_hl.infinite, t.hover, preview_look);
+             } else {
+@@ -735,3 +726,2 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                 let list_id = *list_gen;
+-                let hl = (hl_key, &*hl_slot, hl_origin, &mut *hl_infinite);
+                 draw_highlight_gpu(
+@@ -739,3 +729,3 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                     &xf,
+-                    list,
++                    (list, Some((list, gpu_device.as_ref()))),
+                     list_id,
+@@ -749,3 +739,3 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
+                 );
+-                draw_highlight(painter, &xf, list, hl_infinite, t.selection, look);
++                draw_highlight(painter, &xf, list, &hl.infinite, t.selection, look);
+             } else {
+@@ -1121,6 +1111,19 @@ fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option
+             let ap = app.session.settings.pickbox.max(1.0) * 1.5 / scale;
+-            app.canvas.hover = cadcraft_engine::select::pick_in(&st.pick_doc(), &st.edit_space(), st.viewport_frozen(), w, ap)
+-                .filter(|h| st.doc.entity(*h).is_none_or(|e| !cadcraft_engine::select::preview_filtered(&st.doc, e, filter)));
+-            app.canvas.hover_at = hover_pos;
+-            app.canvas.hover_world = view;
++            let ask = hover_pick::Ask {
++                uid: st.uid,
++                revision: st.revision,
++                doc: st.pick_doc(),
++                space: st.edit_space(),
++                frozen: st.viewport_frozen(),
++                at: w,
++                aperture: ap,
++            };
++            if let Some(found) = app.canvas.hover_pick.pick(ask, ui.ctx()) {
++                app.canvas.hover = found.filter(|h| st.doc.entity(*h).is_none_or(|e| !cadcraft_engine::select::preview_filtered(&st.doc, e, filter)));
++                app.canvas.hover_at = hover_pos;
++                app.canvas.hover_world = view;
++            } else {
++                // Being prepared: asked again when it is.
++                (app.canvas.hover, app.canvas.hover_at) = (None, None);
++            }
+         }
+@@ -1130,2 +1133,20 @@ fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option
+         app.canvas.hover_world = None;
++        // A drawing just shown: be ready for when the pointer comes. (Not in a layout: moving the
++        // view in a viewport changes the drawing in place, which nothing else may hold then.)
++        if let Ok(st) = app.session.state()
++            && selecting
++            && st.space == cadcraft_doc::Space::Model
++            && app.canvas.hover_pick.is_new(st.uid)
++        {
++            let ask = hover_pick::Ask {
++                uid: st.uid,
++                revision: st.revision,
++                doc: st.pick_doc(),
++                space: st.edit_space(),
++                frozen: st.viewport_frozen(),
++                at: st.view().center,
++                aperture: app.session.settings.pickbox.max(1.0) * 1.5 / scale,
++            };
++            app.canvas.hover_pick.ready(&ask, ui.ctx());
++        }
+     }
+diff --git a/crates/ui-egui/src/canvas/draw.rs b/crates/ui-egui/src/canvas/draw.rs
+--- a/crates/ui-egui/src/canvas/draw.rs
++++ b/crates/ui-egui/src/canvas/draw.rs
+@@ -1 +1,2 @@
++use super::highlight::{Highlight, LARGE_LIST, Style};
+ use super::list::preview_options;
+@@ -198,2 +199,3 @@ pub(crate) fn draw_list(p: &egui::Painter, xf: &Xf, list: &DisplayList, bg: Rgb,
+ /// `prims`: the primitives of `sel` in `list`, asked for only when the vertex data is rebuilt.
++/// With the list shared it is made in the background when the list is large ([`super::highlight`]).
+ /// `stencil`: [`crate::gpu::Stencil::Inside`] keeps it inside a clipped viewport's outline.
+@@ -203,3 +205,3 @@ pub(super) fn draw_highlight_gpu(
+     xf: &Xf,
+-    list: &DisplayList,
++    (list, shared): (&DisplayList, Option<(&std::sync::Arc<DisplayList>, Option<&egui_wgpu::wgpu::Device>)>),
+     list_gen: u64,
+@@ -209,3 +211,3 @@ pub(super) fn draw_highlight_gpu(
+     look: Look,
+-    hl: (&mut Option<u64>, &crate::gpu::MeshSlot, &mut Vec2, &mut Vec<usize>),
++    hl: &mut Highlight,
+     stencil: crate::gpu::Stencil,
+@@ -213,7 +215,11 @@ pub(super) fn draw_highlight_gpu(
+ ) {
+-    let (hl_key, hl_slot, hl_origin, hl_infinite) = hl;
++    use std::hash::{Hash, Hasher};
++    let what = {
++        let mut h = std::collections::hash_map::DefaultHasher::new();
++        (sel, color.to_array(), look.width.to_bits(), look.dashed).hash(&mut h);
++        h.finish()
++    };
+     let hl_hash = |o: Vec2| {
+-        use std::hash::{Hash, Hasher};
+         let mut h = std::collections::hash_map::DefaultHasher::new();
+-        (list_gen, sel, o.x.to_bits(), o.y.to_bits(), color.to_array(), look.width.to_bits(), look.dashed).hash(&mut h);
++        (list_gen, what, o.x.to_bits(), o.y.to_bits()).hash(&mut h);
+         h.finish()
+@@ -221,15 +227,19 @@ pub(super) fn draw_highlight_gpu(
+     let view_height = f64::from(xf.rect.height()) / xf.scale.max(1e-300);
+-    let reuse = *hl_key == Some(hl_hash(*hl_origin)) && crate::gpu::origin_usable(*hl_origin, &list.bounds, xf.center, view_height);
+-    let origin = if reuse { *hl_origin } else { crate::gpu::choose_origin(&list.bounds, xf.center, view_height) };
+-    let key = hl_hash(origin);
+-    if *hl_key != Some(key) {
+-        let prims = prims();
+-        let mesh = crate::gpu::build_highlight_mesh(list, &prims, origin, color.to_array(), look.width, look.dashed);
+-        *hl_infinite = prims.into_iter().filter(|&i| list.prims.get(i).is_some_and(|p| matches!(p.kind, Kind::Infinite { .. }))).collect();
+-        if let Ok(mut slot) = hl_slot.lock() {
+-            *slot = Some(mesh);
++    let usable = |o: Vec2| crate::gpu::origin_usable(o, &list.bounds, xf.center, view_height);
++    let reuse = hl.key == Some(hl_hash(hl.origin)) && usable(hl.origin);
++    if !reuse {
++        let origin = hl.origin_ahead().filter(|o| usable(*o)).unwrap_or_else(|| crate::gpu::choose_origin(&list.bounds, xf.center, view_height));
++        let style = Style { color: color.to_array(), width: look.width, dashed: look.dashed };
++        match shared {
++            Some((list, device)) if !cfg!(target_arch = "wasm32") && list.prims.len() >= LARGE_LIST => {
++                if !hl.make_behind(hl_hash(origin), what, origin, list, sel, style, device, p.ctx()) {
++                    return;
++                }
++            }
++            _ => hl.make(hl_hash(origin), what, origin, list, &prims(), style),
+         }
+-        *hl_key = Some(key);
+-        *hl_origin = origin;
++    } else {
++        hl.stop();
+     }
++    let Some(key) = hl.key else { return };
+     let center = xf.rect.center();
+@@ -239,4 +249,4 @@ pub(super) fn draw_highlight_gpu(
+             key,
+-            slot: hl_slot.clone(),
+-            offset: [(hl_origin.x - xf.center.x) as f32, (hl_origin.y - xf.center.y) as f32],
++            slot: hl.slot.clone(),
++            offset: [(hl.origin.x - xf.center.x) as f32, (hl.origin.y - xf.center.y) as f32],
+             scale: xf.scale as f32,
+@@ -244,3 +254,3 @@ pub(super) fn draw_highlight_gpu(
+             layer,
+-            xform: xf.gpu_xform(*hl_origin, Mat3::IDENTITY),
++            xform: xf.gpu_xform(hl.origin, Mat3::IDENTITY),
+             dash: if look.dashed { 10.0 } else { 0.0 },
+diff --git a/crates/ui-egui/src/canvas/list.rs b/crates/ui-egui/src/canvas/list.rs
+--- a/crates/ui-egui/src/canvas/list.rs
++++ b/crates/ui-egui/src/canvas/list.rs
+@@ -194,3 +194,4 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+                     app.canvas.keep_overview();
+-                    app.canvas.install(job_key, window, *built);
++                    let built = *built;
++                    app.canvas.install(job_key, window, std::sync::Arc::new(built.list), built.build_ms, built.mesh);
+                     app.canvas.built_of = of;
+@@ -213,3 +214,5 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+     let view_height = f64::from(xf.rect.height()) / xf.scale.max(1e-300);
+-    let served = app.canvas.list.is_some() && app.canvas.key == key && inside;
++    // The overview only fills in: the view gets a list of its own all the same, with the detail to
++    // zoom in from it.
++    let served = app.canvas.list.is_some() && app.canvas.key == key && inside && !app.canvas.shows_overview();
+     // The list serves the view: once that rests, build one of all the drawing for when it doesn't.
+@@ -220,4 +223,4 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+     let view_only = app.canvas.list.is_some() && same_content(&app.canvas.key, &key);
+-    if view_only && !inside && app.canvas.show_overview(xf.center, view_height) && app.canvas.key == key {
+-        return;
++    if view_only && !inside {
++        app.canvas.show_overview(xf.center, view_height);
+     }
+@@ -292,3 +295,3 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+     }
+-    app.canvas.list = Some(list);
++    app.canvas.list = Some(std::sync::Arc::new(list));
+     app.canvas.key = key;
+@@ -329,2 +332,6 @@ fn take_in_edit(c: &mut super::CanvasState, st: &cadcraft_engine::DocState, key:
+     }
++    // Highlights being made of the list as it was share it, and changing it would copy it.
++    c.hl.stop();
++    c.hover_hl.stop();
++    let list = std::sync::Arc::make_mut(list);
+     let t0 = crate::now_ms();
+diff --git a/crates/ui-egui/src/canvas/overview.rs b/crates/ui-egui/src/canvas/overview.rs
+--- a/crates/ui-egui/src/canvas/overview.rs
++++ b/crates/ui-egui/src/canvas/overview.rs
+@@ -17,5 +17,5 @@ use crate::gpu::MeshData;
+ const REST_MS: f64 = 1000.0;
+-/// The most points a kept overview may hold (some 350 MB with its vertex data): beyond that the
++/// The most points a kept overview may hold (some 170 MB with its vertex data): beyond that the
+ /// view waits for its own list as before.
+-const MAX_POINTS: usize = 12_000_000;
++const MAX_POINTS: usize = 6_000_000;
+ 
+@@ -24,3 +24,3 @@ pub(super) struct Overview {
+     key: ListKey,
+-    list: DisplayList,
++    list: std::sync::Arc<DisplayList>,
+     built_of: Option<BuiltOf>,
+@@ -54,5 +54,5 @@ pub(super) fn ask(opts: &mut Options, all: &Bounds2, pixels: f64) {
+     let band = 2f64.powi(px.log2().floor().clamp(-1000.0, 1000.0) as i32);
+-    // As much finer as the options were already.
+-    let ahead = if opts.text_detail > 1.0 { Ahead::GPU } else { Ahead::NONE };
+-    ahead.set(opts, band * 0.5);
++    // No finer than that: it is on screen only until the view has a list of its own, and letters
++    // built ahead of the zoom made it three times the size.
++    Ahead::NONE.set(opts, band * 0.5);
+     (opts.min_dash, opts.view) = (band * 2.0, None);
+@@ -89,3 +89,3 @@ impl CanvasState {
+                 built_of: built_of(Options { cancel: None, ..b.opts }),
+-                list: b.list,
++                list: std::sync::Arc::new(b.list),
+                 mesh: Mesh { data: m.data, origin: m.origin, bg: m.bg, weights: m.weights, infinite: m.infinite },
+@@ -121,7 +121,12 @@ impl CanvasState {
+ 
++    /// Whether the overview is the list drawn.
++    pub(super) fn shows_overview(&self) -> bool {
++        self.overview.shown.is_some()
++    }
++
+     /// The view has left the list drawn: draw the overview instead, if there is one that serves
+     /// a view `view_height` high at `center`.
+-    pub(super) fn show_overview(&mut self, center: Vec2, view_height: f64) -> bool {
++    pub(super) fn show_overview(&mut self, center: Vec2, view_height: f64) {
+         let serves = |o: &Overview| crate::gpu::origin_usable(o.mesh.origin, &o.list.bounds, center, view_height);
+-        let Some(o) = self.overview.ready.take_if(|o| serves(o)) else { return false };
++        let Some(o) = self.overview.ready.take_if(|o| serves(o)) else { return };
+         let data = o.mesh.data.share();
+@@ -130,6 +135,5 @@ impl CanvasState {
+         let build_ms = self.build_ms;
+-        self.install(o.key, None, rebuild::Built { opts: Options::default(), list: o.list, build_ms, mesh: Some(mesh) });
++        self.install(o.key, None, o.list, build_ms, Some(mesh));
+         self.built_of = o.built_of;
+         self.overview.shown = Some(o.mesh);
+-        true
+     }
