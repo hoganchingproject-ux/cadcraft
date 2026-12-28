@@ -21,6 +21,10 @@ wildcard_imports = "deny"
 # The activity loads the cdylib; the rest of the workspace checks the rlib.
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "dwg_worker"
+path = "src/dwg_worker.rs"
+
 [target.'cfg(target_os = "android")'.dependencies]
 cadcraft-engine = { workspace = true }
 cadcraft-io = { workspace = true }
