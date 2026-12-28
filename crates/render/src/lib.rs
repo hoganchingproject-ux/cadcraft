@@ -465,8 +465,8 @@ impl<'a> Cull<'a> {
         Self::box_reaches(eb, xf, &win)
     }
 
-    /// The objects of block `blk`, drawn through `xf` at depth `depth`, that may reach the window,
-    /// with their places, in draw order: those whose box ([`Cull::cull_box`]) meets the window
+    /// The objects of block `blk`, drawn through `xf`, that may reach the window,
+    /// with their places, in draw order: those whose box ([`drawn_boxes::DrawnBoxes`]) meets the window
     /// mapped back into the block, found in its R-tree ([`BlockBoxes`], made on first use), and
     /// those with no box. An object drawn inside the window meets it there, so none is left out
     /// that draws there; [`Cull::reaches_in`] still tests each as before. `None` without kept
@@ -479,7 +479,6 @@ impl<'a> Cull<'a> {
         &self,
         blk: &'b cadcraft_doc::Block,
         xf: &Mat3,
-        depth: usize,
         cancelled: impl Fn() -> bool,
     ) -> Option<Vec<(usize, &'b std::sync::Arc<Entity>)>> {
         let kept = self.kept.as_ref()?;
@@ -489,16 +488,9 @@ impl<'a> Cull<'a> {
         let token = blk.entities.content_token();
         let mut kept = kept.borrow_mut();
         if kept.blocks.get(&key).is_none_or(|ix| ix.token != token) {
-            let mut boxes: Vec<Option<Bounds2>> = Vec::with_capacity(blk.entities.len());
-            for e in blk.entities.iter() {
-                if cancelled() {
-                    return None;
-                }
-                boxes.push(
-                    self.cull_box(e, depth)
-                        .or_else(|| Self::drawn_text_box(self.d, e))
-                        .filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite()),
-                );
+            let mut boxes = drawn_boxes::DrawnBoxes::new(self.d, self).of_all(blk, cancelled)?;
+            for b in &mut boxes {
+                *b = b.filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite());
             }
             let unboxed = boxes.iter().enumerate().filter(|(_, b)| b.is_none()).map(|(i, _)| i).collect();
             let tree = rstar::RTree::bulk_load(
@@ -541,22 +533,6 @@ impl<'a> Cull<'a> {
         }
         let corners = eb.corners().map(|c| xf.apply(c));
         corners.iter().any(|c| !c.is_finite()) || Bounds2::from_points(corners).intersects(win)
-    }
-
-    /// For [`BlockBoxes`], the box of what the text `e` in a block draws, measured once by drawing
-    /// it (its box is otherwise only estimated, so every build drew and laid it out again: 30 ms
-    /// for one MTEXT on each move of the cursor), widened by a fiftieth of its size for the
-    /// detail it is drawn at. In a block a text draws the same wherever the block is placed (an
-    /// annotative one is scaled only at the top level), so not one that is annotative; nor one
-    /// that draws nothing here (on a layer turned off), which may draw where its block is.
-    fn drawn_text_box(d: &Drawing, e: &Entity) -> Option<Bounds2> {
-        if !matches!(e.kind, EntityKind::Text(_) | EntityKind::MText(_)) || cadcraft_doc::is_annotative(e) {
-            return None;
-        }
-        let list = pipeline::build_entities_in_viewport(d, std::iter::once(e), &Options { linetypes: false, ..Default::default() }, &[]);
-        // Every primitive's points: strokes (SHX letters, underlines) and fills (TrueType letters).
-        let b = Bounds2::from_points(list.prims.iter().flat_map(|p| list.points(p).iter().copied()));
-        (!b.is_empty()).then(|| b.expand((b.max - b.min).len() / 50.0))
     }
 
     /// The box [`Cull::reaches`] tests of `e` at nesting depth `depth`, in the coordinates it is
@@ -1048,6 +1024,7 @@ mod dim_block;
 mod dim_draw;
 mod display;
 mod draw;
+mod drawn_boxes;
 mod pipeline;
 mod plotted_blocks;
 mod props;
