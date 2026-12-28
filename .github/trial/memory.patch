@@ -1,0 +1,367 @@
+diff --git a/crates/doc/src/entity.rs b/crates/doc/src/entity.rs
+--- a/crates/doc/src/entity.rs
++++ b/crates/doc/src/entity.rs
+@@ -424,6 +424,6 @@ impl EntityKind {
+                     // Transformed exactly like a block reference.
+-                    let mut k = EntityKind::Insert(b.clone());
++                    let mut k = EntityKind::Insert((**b).clone());
+                     k.transform(m);
+                     if let EntityKind::Insert(nb) = k {
+-                        *b = nb;
++                        **b = nb;
+                     }
+diff --git a/crates/doc/src/entity/block.rs b/crates/doc/src/entity/block.rs
+--- a/crates/doc/src/entity/block.rs
++++ b/crates/doc/src/entity/block.rs
+@@ -24,3 +24,3 @@ pub struct Attrib {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub multiline: Option<MultilineAttrib>,
++    pub multiline: Option<Box<MultilineAttrib>>,
+     /// Its other modes: Verify, Preset and Lock position.
+@@ -112,3 +112,3 @@ impl Attrib {
+         if let Some(ml) = &mut self.multiline {
+-            *ml = ml.transformed(m);
++            **ml = ml.transformed(m);
+         }
+diff --git a/crates/doc/src/entity/dim.rs b/crates/doc/src/entity/dim.rs
+--- a/crates/doc/src/entity/dim.rs
++++ b/crates/doc/src/entity/dim.rs
+@@ -71,3 +71,3 @@ pub struct Dimension {
+     #[serde(default, skip_serializing_if = "DimMarks::is_empty")]
+-    pub marks: DimMarks,
++    pub marks: Box<DimMarks>,
+ }
+@@ -242,3 +242,3 @@ pub struct MLeader {
+     pub dogleg: f64,
+-    pub text: Option<MText>,
++    pub text: Option<Box<MText>>,
+     #[serde(default = "standard")]
+@@ -253,3 +253,3 @@ pub struct MLeader {
+     #[serde(default)]
+-    pub block: Option<Insert>,
++    pub block: Option<Box<Insert>>,
+ }
+diff --git a/crates/doc/src/entity/layout.rs b/crates/doc/src/entity/layout.rs
+--- a/crates/doc/src/entity/layout.rs
++++ b/crates/doc/src/entity/layout.rs
+@@ -32,3 +32,3 @@ pub struct Viewport {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub ucs: Option<ViewportUcs>,
++    pub ucs: Option<Box<ViewportUcs>>,
+     /// UCS per viewport (UCSVP, DXF group 71): the viewport keeps its own UCS instead of
+@@ -250,6 +250,6 @@ pub struct Table {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub breaks: Option<crate::TableBreak>,
++    pub breaks: Option<Box<crate::TableBreak>>,
+     /// The CSV file the cells come from (DATALINK).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub data_link: Option<crate::DataLink>,
++    pub data_link: Option<Box<crate::DataLink>>,
+     /// What another program's file held for this table beyond the model, kept while the table is
+diff --git a/crates/doc/src/extents.rs b/crates/doc/src/extents.rs
+--- a/crates/doc/src/extents.rs
++++ b/crates/doc/src/extents.rs
+@@ -1198,3 +1198,3 @@ fn bounds_in<'a>(
+             if let Some(ins) = &m.block {
+-                let be = Entity { handle: e.handle, common: e.common.clone(), kind: EntityKind::Insert(ins.clone()) };
++                let be = Entity { handle: e.handle, common: e.common.clone(), kind: EntityKind::Insert((**ins).clone()) };
+                 b = b.union(&bounds_in(d, &be, depth, blocks, in_drawing, count, frozen));
+diff --git a/crates/engine/src/cmd/annotate/mleader.rs b/crates/engine/src/cmd/annotate/mleader.rs
+--- a/crates/engine/src/cmd/annotate/mleader.rs
++++ b/crates/engine/src/cmd/annotate/mleader.rs
+@@ -22,14 +22,16 @@ fn mleader_kind(s: &Session, pts: &[Vec2], text: &str, landing: bool) -> Option<
+         dogleg,
+-        text: (!text.is_empty()).then(|| MText {
+-            insert: v3(tpos),
+-            height: th,
+-            width: 0.0,
+-            attach,
+-            rotation: 0.0,
+-            style: st.text_style.clone(),
+-            contents: text.replace('\n', "\\P"),
+-            line_spacing: 1.0,
+-            line_spacing_exact: false,
+-            columns: None,
+-            background: None,
++        text: (!text.is_empty()).then(|| {
++            Box::new(MText {
++                insert: v3(tpos),
++                height: th,
++                width: 0.0,
++                attach,
++                rotation: 0.0,
++                style: st.text_style.clone(),
++                contents: text.replace('\n', "\\P"),
++                line_spacing: 1.0,
++                line_spacing_exact: false,
++                columns: None,
++                background: None,
++            })
+         }),
+diff --git a/crates/engine/src/cmd/blocks.rs b/crates/engine/src/cmd/blocks.rs
+--- a/crates/engine/src/cmd/blocks.rs
++++ b/crates/engine/src/cmd/blocks.rs
+@@ -393,3 +393,3 @@ fn new_reference(
+                 props: Default::default(),
+-                multiline: ad.multiline.as_ref().map(|ml| ml.transformed(&m)),
++                multiline: ad.multiline.as_ref().map(|ml| Box::new(ml.transformed(&m))),
+                 modes: ad.modes.for_reference(),
+diff --git a/crates/engine/src/cmd/blocks/attribs.rs b/crates/engine/src/cmd/blocks/attribs.rs
+--- a/crates/engine/src/cmd/blocks/attribs.rs
++++ b/crates/engine/src/cmd/blocks/attribs.rs
+@@ -127,3 +127,3 @@ pub(super) fn synced(blk: &Block, defs: &[&Attrib], ins: &Insert) -> Vec<Attrib>
+                 props: Default::default(),
+-                multiline: ad.multiline.as_ref().map(|ml| ml.transformed(&m)),
++                multiline: ad.multiline.as_ref().map(|ml| Box::new(ml.transformed(&m))),
+                 modes: ad.modes.for_reference(),
+diff --git a/crates/engine/src/cmd/mleader_content.rs b/crates/engine/src/cmd/mleader_content.rs
+--- a/crates/engine/src/cmd/mleader_content.rs
++++ b/crates/engine/src/cmd/mleader_content.rs
+@@ -71,3 +71,3 @@ pub(super) fn apply(s: &Session, k: EntityKind, c: &Content) -> Result<EntityKin
+         m.text = None;
+-        m.block = Some(ins);
++        m.block = Some(Box::new(ins));
+     }
+diff --git a/crates/engine/src/cmd/mleader_edit.rs b/crates/engine/src/cmd/mleader_edit.rs
+--- a/crates/engine/src/cmd/mleader_edit.rs
++++ b/crates/engine/src/cmd/mleader_edit.rs
+@@ -656,3 +656,3 @@ fn collect(s: &mut Session, hs: &[Handle], at: Vec2, layout: Layout, spacing: Op
+         ins.insert = Vec3::new(b.insert.x + target.x - centre.x, b.insert.y + target.y - centre.y, b.insert.z);
+-        placed.push(ins);
++        placed.push(*ins);
+         x += size.x + gap;
+@@ -667,3 +667,3 @@ fn collect(s: &mut Session, hs: &[Handle], at: Vec2, layout: Layout, spacing: Op
+     let mut rest = placed.split_off(1.min(placed.len()));
+-    merged.block = placed.pop();
++    merged.block = placed.pop().map(Box::new);
+     let common = s.doc()?.entity(first_h).map(|e| e.common.clone());
+diff --git a/crates/engine/src/cmd/modify/explode.rs b/crates/engine/src/cmd/modify/explode.rs
+--- a/crates/engine/src/cmd/modify/explode.rs
++++ b/crates/engine/src/cmd/modify/explode.rs
+@@ -479,6 +479,6 @@ fn explode_mleader(e: &Entity, m: &cadcraft_doc::MLeader) -> Option<Vec<Entity>>
+     if let Some(t) = &m.text {
+-        v.push(piece(EntityKind::MText(t.clone())));
++        v.push(piece(EntityKind::MText((**t).clone())));
+     }
+     if let Some(b) = &m.block {
+-        v.push(piece(EntityKind::Insert(b.clone())));
++        v.push(piece(EntityKind::Insert((**b).clone())));
+     }
+diff --git a/crates/engine/src/cmd/modify2/textedit.rs b/crates/engine/src/cmd/modify2/textedit.rs
+--- a/crates/engine/src/cmd/modify2/textedit.rs
++++ b/crates/engine/src/cmd/modify2/textedit.rs
+@@ -80,3 +80,3 @@ pub(crate) fn editor_for(s: &Session, h: Handle) -> Option<crate::TextEditor> {
+         // A multileader's text opens in the same editor (#1081).
+-        EntityKind::MLeader(m) => m.text.clone().map(|mtext| TextEditor { mtext, kind: EditorKind::MText, key, extents: None }),
++        EntityKind::MLeader(m) => m.text.clone().map(|mtext| TextEditor { mtext: *mtext, kind: EditorKind::MText, key, extents: None }),
+         // The box covers the text as drawn: its value, or a definition's tag.
+diff --git a/crates/engine/src/cmd/props/set.rs b/crates/engine/src/cmd/props/set.rs
+--- a/crates/engine/src/cmd/props/set.rs
++++ b/crates/engine/src/cmd/props/set.rs
+@@ -728,6 +728,6 @@ fn mleader<'c>(m: &mut cadcraft_doc::MLeader, c: &'c Call<'_>, h: Handle, used:
+             if let (Some(b), Some((_, shift))) = (&mut m.block, block_shift) {
+-                let mut k = EntityKind::Insert(b.clone());
++                let mut k = EntityKind::Insert((**b).clone());
+                 k.transform(&cadcraft_geom::Mat3::translate(Vec2::new(shift, 0.0)));
+                 if let EntityKind::Insert(nb) = k {
+-                    *b = nb;
++                    **b = nb;
+                 }
+diff --git a/crates/engine/src/cmd/table/breaks.rs b/crates/engine/src/cmd/table/breaks.rs
+--- a/crates/engine/src/cmd/table/breaks.rs
++++ b/crates/engine/src/cmd/table/breaks.rs
+@@ -95,3 +95,3 @@ fn run_break(s: &mut Session, p: &Value) -> Result<Value> {
+         }
+-        t.breaks = if b == TableBreak::default() { None } else { Some(b) };
++        t.breaks = (*b != TableBreak::default()).then_some(b);
+         Ok(Vec::new())
+@@ -368,3 +368,3 @@ fn run_datalink(s: &mut Session, p: &Value) -> Result<Value> {
+         let start_row = start.unwrap_or(usize::from(t.title)).min(t.cells.len());
+-        t.data_link = Some(DataLink { path: path.clone(), start_row });
++        t.data_link = Some(Box::new(DataLink { path: path.clone(), start_row }));
+         Ok(Vec::new())
+diff --git a/crates/engine/src/cmd/text_contents.rs b/crates/engine/src/cmd/text_contents.rs
+--- a/crates/engine/src/cmd/text_contents.rs
++++ b/crates/engine/src/cmd/text_contents.rs
+@@ -391,3 +391,3 @@ fn attributes(ins: &mut Insert, attmode: i64) -> impl Iterator<Item = (&str, Slo
+         .filter(move |a| !a.constant && drawn(a, attmode))
+-        .map(|a| (a.tag.as_str(), Slot::Single(&mut a.text, a.multiline.as_mut())))
++        .map(|a| (a.tag.as_str(), Slot::Single(&mut a.text, a.multiline.as_deref_mut())))
+ }
+@@ -397,3 +397,3 @@ fn tagged<'a>(ins: &'a mut Insert, tag: &str, attmode: i64) -> Option<Slot<'a>>
+     let with_tag = ins.attribs.iter_mut().filter(|a| !a.constant && a.tag.eq_ignore_ascii_case(tag));
+-    with_tag.min_by_key(|a| !drawn(a, attmode)).map(|a| Slot::Single(&mut a.text, a.multiline.as_mut()))
++    with_tag.min_by_key(|a| !drawn(a, attmode)).map(|a| Slot::Single(&mut a.text, a.multiline.as_deref_mut()))
+ }
+diff --git a/crates/engine/src/cmd/text_contents/case.rs b/crates/engine/src/cmd/text_contents/case.rs
+--- a/crates/engine/src/cmd/text_contents/case.rs
++++ b/crates/engine/src/cmd/text_contents/case.rs
+@@ -119,3 +119,3 @@ fn change_kind(d: &Drawing, kind: &mut EntityKind, attmode: i64, case: Case) ->
+         EntityKind::MText(m) => edit(Slot::Multi(m)),
+-        EntityKind::AttDef(a) => edit(Slot::Single(&mut a.text, a.multiline.as_mut())),
++        EntityKind::AttDef(a) => edit(Slot::Single(&mut a.text, a.multiline.as_deref_mut())),
+         EntityKind::Insert(ins) => any_changed(attributes(ins, attmode).map(|(_, slot)| edit(slot))),
+diff --git a/crates/engine/src/cmd/text_contents/count.rs b/crates/engine/src/cmd/text_contents/count.rs
+--- a/crates/engine/src/cmd/text_contents/count.rs
++++ b/crates/engine/src/cmd/text_contents/count.rs
+@@ -173,3 +173,3 @@ fn numbered_slot<'a>(kind: &'a mut EntityKind, tag: Option<&str>, attmode: i64)
+         EntityKind::MText(m) => return Some(Slot::Multi(m)),
+-        EntityKind::AttDef(a) => return Some(Slot::Single(&mut a.text, a.multiline.as_mut())),
++        EntityKind::AttDef(a) => return Some(Slot::Single(&mut a.text, a.multiline.as_deref_mut())),
+         EntityKind::MLeader(m) => match (&mut m.text, &mut m.block) {
+diff --git a/crates/engine/src/select.rs b/crates/engine/src/select.rs
+--- a/crates/engine/src/select.rs
++++ b/crates/engine/src/select.rs
+@@ -1958,3 +1958,3 @@ fn blank_snap_points(e: &Entity) -> Vec<Vec2> {
+         EntityKind::MText(t) if is_blank_mtext(t) => vec![t.insert.xy()],
+-        EntityKind::MLeader(m) if m.text.as_ref().is_some_and(is_blank_mtext) => {
++        EntityKind::MLeader(m) if m.text.as_deref().is_some_and(is_blank_mtext) => {
+             m.text.iter().map(|t| t.insert.xy()).chain(m.block.iter().map(|b| b.insert.xy())).collect()
+diff --git a/crates/io/src/dxf_mleader.rs b/crates/io/src/dxf_mleader.rs
+--- a/crates/io/src/dxf_mleader.rs
++++ b/crates/io/src/dxf_mleader.rs
+@@ -340,3 +340,3 @@ pub(crate) fn read(tags: &[Tag]) -> MLeader {
+         dogleg,
+-        text,
++        text: text.map(Box::new),
+         style: def.name,
+@@ -344,3 +344,3 @@ pub(crate) fn read(tags: &[Tag]) -> MLeader {
+         spline: p.leader_type == Some(2),
+-        block,
++        block: block.map(Box::new),
+     }
+diff --git a/crates/io/src/dxf_read.rs b/crates/io/src/dxf_read.rs
+--- a/crates/io/src/dxf_read.rs
++++ b/crates/io/src/dxf_read.rs
+@@ -252,2 +252,8 @@ pub fn read(bytes: &[u8]) -> Result<Drawing> {
+ pub(super) fn read_with_origin(bytes: &[u8], from_dwg: bool, control: &ReadControl) -> Result<Drawing> {
++    read_from(bytes.into(), from_dwg, control)
++}
++
++/// [`read_with_origin`]; text given to it whole is freed once it is split into groups, not kept
++/// beside the drawing being made of them (some 150 MB for a floor plan of 16 MB as a DWG).
++pub(super) fn read_from(bytes: std::borrow::Cow<'_, [u8]>, from_dwg: bool, control: &ReadControl) -> Result<Drawing> {
+     read_budgeted(bytes, 4_000_000, hatch::MAX_READ_CURVE_POINTS, None, from_dwg, control)
+@@ -284,3 +290,3 @@ fn saved_own_seed(secs: &[craft_dxf::SectionRef<'_>]) -> Option<Handle> {
+ fn read_budgeted(
+-    bytes: &[u8],
++    bytes: std::borrow::Cow<'_, [u8]>,
+     mut table_cells_left: usize,
+@@ -293,3 +299,3 @@ fn read_budgeted(
+     control.stage(ReadStage::ParsingDxf);
+-    let parsed = craft_dxf::parse(bytes);
++    let parsed = craft_dxf::parse(&bytes);
+     #[cfg(test)]
+@@ -307,2 +313,8 @@ fn read_budgeted(
+     }
++    // IMAGEFRAME is the RASTERVARIABLES object's group 70, not a HEADER variable: the mode the
++    // parser selected there, from the file's own spelling, else the default (1). A `$IMAGEFRAME`
++    // tag another writer put in HEADER must not decide what the drawing does.
++    let image_frame = frame::image_frame(&bytes, &tags);
++    // All that the text was still needed for.
++    drop(bytes);
+     let mut d = Drawing::new_imperial();
+@@ -448,6 +460,2 @@ fn read_budgeted(
+     apply_sortents(&mut d, &objs.sortents, &rx.brs, &paper_block_for, &first_layout);
+-    // IMAGEFRAME is the RASTERVARIABLES object's group 70, not a HEADER variable: the mode the
+-    // parser selected there, from the file's own spelling, else the default (1). A `$IMAGEFRAME`
+-    // tag another writer put in HEADER must not decide what the drawing does.
+-    let image_frame = frame::image_frame(bytes, &tags);
+     objs.apply(&mut d, &rx);
+diff --git a/crates/io/src/dxf_read/entities.rs b/crates/io/src/dxf_read/entities.rs
+--- a/crates/io/src/dxf_read/entities.rs
++++ b/crates/io/src/dxf_read/entities.rs
+@@ -531,3 +531,3 @@ pub(super) fn entity_with_table_budget(
+                 from_below,
+-                ucs: viewport_ucs(tags),
++                ucs: viewport_ucs(tags).map(Box::new),
+                 ucs_per_viewport: t.i(71) == Some(1),
+@@ -769,3 +769,3 @@ pub(super) fn entity_extras(kind: &str, tags: &[Tag], h: Handle, k: &mut EntityK
+             }
+-            dm.marks = crate::dxf_ext::read_marks(tags);
++            *dm.marks = crate::dxf_ext::read_marks(tags);
+             // Group 52: the extension lines' angle relative to the dimension line (DIMEDIT Oblique).
+@@ -988,3 +988,3 @@ pub(super) fn insert_attribs(recs: &[(String, &[Tag])], i: &mut usize, left_tilt
+                 props: attrib_props(&tt),
+-                multiline,
++                multiline: multiline.map(Box::new),
+                 // Hidden (group 60) with its definition by a visibility state.
+diff --git a/crates/io/src/dxf_read/text.rs b/crates/io/src/dxf_read/text.rs
+--- a/crates/io/src/dxf_read/text.rs
++++ b/crates/io/src/dxf_read/text.rs
+@@ -242,3 +242,3 @@ pub(super) fn attdef(tags: &[Tag], c: &mut Common) -> Attrib {
+         props: Default::default(),
+-        multiline,
++        multiline: multiline.map(Box::new),
+         modes: attrib_modes(own.0),
+diff --git a/crates/io/src/dxf_table.rs b/crates/io/src/dxf_table.rs
+--- a/crates/io/src/dxf_table.rs
++++ b/crates/io/src/dxf_table.rs
+@@ -262,3 +262,9 @@ struct TableExtra {
+ pub(crate) fn table_xdata(t: &Table) -> Vec<String> {
+-    let mut x = TableExtra { v: 1, rows: t.row_styles.clone(), cells: Vec::new(), breaks: t.breaks.clone(), link: t.data_link.clone() };
++    let mut x = TableExtra {
++        v: 1,
++        rows: t.row_styles.clone(),
++        cells: Vec::new(),
++        breaks: t.breaks.as_deref().cloned(),
++        link: t.data_link.as_deref().cloned(),
++    };
+     for (r, row) in t.cells.iter().enumerate() {
+@@ -291,5 +297,5 @@ pub(crate) fn read_table_xdata(tags: &[Tag], t: &mut Table) {
+         b.offsets.truncate(MAX_TABLE_PARTS);
+-        b
++        Box::new(b)
+     });
+-    t.data_link = x.link.filter(|l| !l.path.trim().is_empty() && l.path.len() <= 4096);
++    t.data_link = x.link.filter(|l| !l.path.trim().is_empty() && l.path.len() <= 4096).map(Box::new);
+ }
+diff --git a/crates/io/src/dxf_write/entity.rs b/crates/io/src/dxf_write/entity.rs
+--- a/crates/io/src/dxf_write/entity.rs
++++ b/crates/io/src/dxf_write/entity.rs
+@@ -1060,3 +1060,3 @@ fn mleader_fallback(w: &mut W, d: &Drawing, e: &Entity, m: &MLeader, owner: &str
+     if let Some(t) = &m.text {
+-        let te = part(w, EntityKind::MText(t.clone()));
++        let te = part(w, EntityKind::MText((**t).clone()));
+         entity(w, d, &te, owner, paper, cx);
+@@ -1064,3 +1064,3 @@ fn mleader_fallback(w: &mut W, d: &Drawing, e: &Entity, m: &MLeader, owner: &str
+     if let Some(ins) = &m.block {
+-        let ie = part(w, EntityKind::Insert(ins.clone()));
++        let ie = part(w, EntityKind::Insert((**ins).clone()));
+         entity(w, d, &ie, owner, paper, cx);
+diff --git a/crates/io/src/lib.rs b/crates/io/src/lib.rs
+--- a/crates/io/src/lib.rs
++++ b/crates/io/src/lib.rs
+@@ -101,3 +101,3 @@ fn ext(name: impl AsRef<Path>) -> String {
+ pub fn read(bytes: &[u8], name: impl AsRef<Path>) -> Result<Drawing> {
+-    read_source(bytes, name.as_ref()).map(|(d, _)| d)
++    read_controlled(bytes, name, &ReadControl::default())
+ }
+@@ -109,3 +109,3 @@ pub fn read(bytes: &[u8], name: impl AsRef<Path>) -> Result<Drawing> {
+ pub fn read_controlled(bytes: &[u8], name: impl AsRef<Path>, control: &ReadControl) -> Result<Drawing> {
+-    read_source_with(bytes, name.as_ref(), control).map(|(d, _)| d)
++    read_source_with(bytes, name.as_ref(), control, false).map(|(d, _)| d)
+ }
+@@ -115,3 +115,3 @@ pub fn read_controlled(bytes: &[u8], name: impl AsRef<Path>, control: &ReadContr
+ pub(crate) fn read_source(bytes: &[u8], name: &Path) -> Result<(Drawing, Option<Vec<u8>>)> {
+-    read_source_with(bytes, name, &ReadControl::default())
++    read_source_with(bytes, name, &ReadControl::default(), true)
+ }
+@@ -124,4 +124,4 @@ thread_local! {
+ 
+-/// [`read_source`] with a [`ReadControl`] ([`read_controlled`]).
+-fn read_source_with(bytes: &[u8], name: &Path, control: &ReadControl) -> Result<(Drawing, Option<Vec<u8>>)> {
++/// [`read_source`] with a [`ReadControl`] ([`read_controlled`]), returning the DXF only to keep.
++fn read_source_with(bytes: &[u8], name: &Path, control: &ReadControl, keep: bool) -> Result<(Drawing, Option<Vec<u8>>)> {
+     let stop = || if control.cancelled() { Err(IoError::Cancelled) } else { Ok(()) };
+@@ -138,3 +138,4 @@ fn read_source_with(bytes: &[u8], name: &Path, control: &ReadControl) -> Result<
+         let (dxf, notes) = decoded.map_err(dwg_error)?;
+-        let mut d = dxf_read::read_with_origin(&dxf, true, control).map_err(|e| match e {
++        let (kept, text) = if keep { (Some(dxf.clone()), dxf) } else { (None, dxf) };
++        let mut d = dxf_read::read_from(text.into(), true, control).map_err(|e| match e {
+             IoError::Cancelled => IoError::Cancelled,
+@@ -145,3 +146,3 @@ fn read_source_with(bytes: &[u8], name: &Path, control: &ReadControl) -> Result<
+         d.read_notes = notes.into_iter().map(|note| cadcraft_dwg_message(&note)).collect();
+-        return Ok((d, Some(dxf)));
++        return Ok((d, kept));
+     }
