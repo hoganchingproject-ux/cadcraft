@@ -34,4 +34,15 @@ shot 3-moved
 adb shell input tap $((w / 2)) $((h / 2))
 shot 4-tapped
 adb shell dumpsys meminfo $app >"$out/memory.txt" || true
+# "Open with": every name file and chat apps have for a DWG has to lead here.
+for type in application/acad application/x-autocad application/octet-stream image/vnd.dwg drawing/dwg; do
+    adb shell cmd package query-activities --brief -a android.intent.action.VIEW -t "$type" -d content://chat.app/item/7 | grep "$app" >/dev/null \
+        || { echo "not offered for $type"; exit 1; }
+done
+adb shell cmd package query-activities --brief -a android.intent.action.SEND -t application/octet-stream | grep "$app" >/dev/null
+# Started by a drawing whose name has lost its ending, with the app not running.
+adb shell am force-stop $app
+adb shell "cp $dir/$name $dir/item7 && chown \$(stat -c %u:%g /data/data/$app) $dir/item7 && restorecon $dir/item7"
+adb shell am start -W -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/item7"
+shot 5-opened-by-another-app 15
 adb shell pidof $app >/dev/null
