@@ -106,6 +106,17 @@ fn one_finger_moves_the_drawing_with_it() {
 }
 
 #[test]
+fn a_drag_told_only_by_its_ends_still_moves_the_drawing() {
+    let (mut h, _files, _) = viewer();
+    let (from, to) = (pos2(300.0, 250.0), pos2(420.0, 310.0));
+    let (held, tall) = (world(&h, from), height(&h));
+    fingers(&mut h, &[(0, TouchPhase::Start, from), (0, TouchPhase::End, to)]);
+    h.run_steps(1);
+    assert!(world(&h, to).dist(held) < 1e-6 * tall, "the point under the finger stays under it");
+    assert!(h.state().viewer.as_ref().unwrap().info.is_none(), "a drag is no tap");
+}
+
+#[test]
 fn two_fingers_zoom_about_the_point_between_them_and_move_it() {
     let (mut h, _files, _) = viewer();
     let (a, b) = (pos2(400.0, 250.0), pos2(500.0, 250.0));
