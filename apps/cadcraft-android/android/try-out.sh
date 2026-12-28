@@ -30,7 +30,12 @@ adb shell "$worker --dwg-worker <$tmp/request >$tmp/reply"; adb pull $tmp/reply 
 python3 "$here/dwg-of.py" reply /tmp/reply "/tmp/$name"
 adb shell mkdir -p $dir; adb push "/tmp/$name" "$dir/$name"; adb push "$dxf" "$dir/plan.dxf"
 opened() {
-    adb logcat -d | grep -F "opened $1" >/dev/null || { echo "$1 did not open"; exit 1; }
+    adb logcat -d | grep -F "opened $1" >/dev/null || {
+        echo "$1 did not open"
+        # What each of its threads waits for.
+        adb shell "debuggerd -b \$(pidof $app)" >"$out/threads.txt" || true
+        exit 1
+    }
 }
 adb shell "chown -R \$(stat -c %u:%g /data/data/$app) $dir && restorecon -R $dir"
 adb shell am start -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/$name"
