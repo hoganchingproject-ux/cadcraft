@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No permissions: the viewer reads only the files the user hands it, and has no network. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.cadcraft.viewer">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:label="CADCraft Viewer"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="colorMode|density|fontScale|keyboard|keyboardHidden|layoutDirection|locale|navigation|orientation|screenLayout|screenSize|smallestScreenSize|touchscreen|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <meta-data android:name="android.app.lib_name" android:value="cadcraft_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Open with: file apps give DWG and DXF these types, or none they know. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/acad" />
+                <data android:mimeType="application/dwg" />
+                <data android:mimeType="application/dxf" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-acad" />
+                <data android:mimeType="application/x-dwg" />
+                <data android:mimeType="application/x-dxf" />
+                <data android:mimeType="image/vnd.dwg" />
+                <data android:mimeType="image/vnd.dxf" />
+                <data android:mimeType="image/x-dwg" />
+                <data android:mimeType="image/x-dxf" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
