@@ -1,0 +1,78 @@
+# The Android viewer's APK (apps/cadcraft-android), and a try-out of it on an emulated phone.
+name: Android viewer
+
+on:
+  push:
+    branches: [android-viewer]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-viewer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_KEYSTORE: ${{ github.workspace }}/.keystore/viewer.keystore
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      # The same key signs every build while the cache keeps it, so a new APK updates the old one.
+      - uses: actions/cache@v4
+        with:
+          path: .keystore
+          key: android-viewer-key
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/*/release
+          key: android-viewer-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: android-viewer-${{ hashFiles('Cargo.lock') }}-
+      - name: Rust targets
+        run: rustup toolchain install stable --profile minimal --target aarch64-linux-android,x86_64-linux-android && rustup default stable
+      - name: Build
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          mkdir -p .keystore
+          bash apps/cadcraft-android/android/build-apk.sh out/CADCraft-Viewer.apk aarch64-linux-android
+          bash apps/cadcraft-android/android/build-apk.sh out/emulator.apk x86_64-linux-android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CADCraft-Viewer
+          path: out/CADCraft-Viewer.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulator-apk
+          path: out/emulator.apk
+          retention-days: 3
+
+  try-out:
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: emulator-apk
+      - name: Open a drawing on an emulated phone
+        run: bash apps/cadcraft-android/android/try-out.sh emulator.apk examples/apartment.dxf shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: try-out
+          path: shots
