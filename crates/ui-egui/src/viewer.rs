@@ -187,6 +187,11 @@ impl Viewer {
                 }
             }
             egui::TouchPhase::End if f.ours => {
+                // A busy phone may tell of a quick drag only by where it ended.
+                if f.at.get(&id).is_some_and(|was| *was != pos) {
+                    self.touch(id, egui::TouchPhase::Move, pos, now);
+                }
+                let f = &mut self.fingers;
                 f.at.remove(&id);
                 if f.at.is_empty() && !f.several {
                     let quick = !f.moved && f.down.is_some_and(|(_, at)| now - at < TAP_TIME);
@@ -397,6 +402,7 @@ fn first_view(app: &mut CadApp, area: Rect) {
         return;
     }
     let Ok(st) = app.session.state_mut() else { return };
+    log::info!("opened {}", st.title);
     if st.space == cadcraft_doc::Space::Model {
         let v = st.view();
         let narrower = SAVED_ASPECT * f64::from(area.height() / area.width().max(1.0));
@@ -724,7 +730,7 @@ fn message(app: &CadApp, ctx: &egui::Context) {
         .interactable(false)
         .show(ctx, |ui| {
             frame().show(ui, |ui| {
-                ui.set_max_width(480.0);
+                ui.set_max_width((ctx.content_rect().width() - 48.0).min(480.0));
                 ui.label(RichText::new(text).size(16.0).color(t.text));
             });
         });
