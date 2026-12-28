@@ -276,3 +276,37 @@ fn on_a_layout_the_building_seen_through_a_viewport_is_measured_not_the_paper() 
     assert_eq!(m.distance, "5400");
     assert!(!m.on_paper());
 }
+
+#[test]
+fn a_drawing_is_first_shown_as_wide_as_it_was_saved_also_on_a_narrow_screen() {
+    let mut s = Session::new();
+    s.execute("rectang", &json!({ "p1": [0, 0], "p2": [1600, 1000] })).unwrap();
+    s.state_mut().unwrap().set_view_quiet(cadcraft_engine::View { center: Vec2::new(800.0, 500.0), height: 1000.0, ..Default::default() });
+    let mut app = CadApp::new(s, Services::default());
+    app.viewer = Some(Viewer::new(|| {}, channel().1));
+    viewer::prepare(&mut app);
+    let mut h = Harness::builder()
+        .with_context_setup(cadcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(400.0, 860.0))
+        .with_pixels_per_point(1.0)
+        .build_ui_state(
+            |ui, app: &mut CadApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let area = h.state().canvas.rect.unwrap();
+    let (a, b) = (screen(&h, 0.0, 0.0), screen(&h, 1600.0, 1000.0));
+    assert!(area.expand(1.0).contains(a) && area.expand(1.0).contains(b), "{a:?} {b:?} in {area:?}");
+    assert!(b.x - a.x > 0.9 * area.width(), "and no smaller than that: {a:?} {b:?} in {area:?}");
+    // Only at first: coming back from a layout leaves the view as it was.
+    let tall = height(&h);
+    h.state_mut().session.execute("layout.new", &json!({ "name": "Sheet" })).unwrap();
+    for name in ["Sheet", "Model"] {
+        h.state_mut().session.execute("layout.set", &json!({ "name": name })).unwrap();
+        h.run_steps(3);
+    }
+    assert_eq!(height(&h), tall);
+}
