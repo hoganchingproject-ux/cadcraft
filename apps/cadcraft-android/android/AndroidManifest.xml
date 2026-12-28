@@ -18,18 +18,46 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Open with: file apps give DWG and DXF these types, or none they know. -->
+            <!-- Open with. DWG and DXF have no agreed type: file and chat apps call them anything from
+                 application/acad to application/octet-stream, and many hand over an address without
+                 the file's name. So every application/* is taken; the app says so if it is no drawing. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
-                <data android:mimeType="application/acad" />
-                <data android:mimeType="application/dwg" />
-                <data android:mimeType="application/dxf" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/x-acad" />
-                <data android:mimeType="application/x-dwg" />
-                <data android:mimeType="application/x-dxf" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="drawing/*" />
+                <data android:mimeType="image/vnd.dwg" />
+                <data android:mimeType="image/vnd.dxf" />
+                <data android:mimeType="image/x-dwg" />
+                <data android:mimeType="image/x-dxf" />
+            </intent-filter>
+            <!-- Files of any other type, or of none, whose address ends in .dwg or .dxf. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathSuffix=".dwg" />
+                <data android:pathSuffix=".DWG" />
+                <data android:pathSuffix=".dxf" />
+                <data android:pathSuffix=".DXF" />
+                <data android:pathPattern=".*\\.dwg" />
+                <data android:pathPattern=".*\\.DWG" />
+                <data android:pathPattern=".*\\.dxf" />
+                <data android:pathPattern=".*\\.DXF" />
+            </intent-filter>
+            <!-- Share. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="drawing/*" />
                 <data android:mimeType="image/vnd.dwg" />
                 <data android:mimeType="image/vnd.dxf" />
                 <data android:mimeType="image/x-dwg" />
