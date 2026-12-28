@@ -21,7 +21,13 @@ adb root; sleep 5; adb wait-for-device
 adb install "$apk"
 shot() { sleep "${2:-3}"; adb exec-out screencap -p >"$out/$1.png"; echo "$1: $(adb shell pidof $app || echo stopped)"; }
 adb shell am start -W -n $app/.MainActivity
-shot 1-start 15
+shot 1-start 20
+read -r w h < <(adb shell wm size | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')
+# The button on the start page shows Android's file picker.
+adb shell input tap $((w / 2)) $((h * 517 / 1000))
+shot 1b-picker 8
+adb shell dumpsys window | grep mCurrentFocus | grep -i documentsui || { echo "no file picker"; exit 1; }
+adb shell input keyevent KEYCODE_BACK; sleep 3
 # A place the app can read, as the file picker would have handed it over.
 name=$(basename "$dxf" .dxf).dwg; dir=/data/data/$app/files; tmp=/data/local/tmp
 worker=$(adb shell "find /data/app -name libdwg_worker.so" | tr -d '\r')
@@ -41,7 +47,6 @@ adb shell "chown -R \$(stat -c %u:%g /data/data/$app) $dir && restorecon -R $dir
 adb shell am start -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/$name"
 shot 2-opened 15
 opened "$name"
-read -r w h < <(adb shell wm size | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')
 adb shell input swipe $((w / 2)) $((h / 2)) $((w / 4)) $((h / 3)) 400
 shot 3-moved
 adb shell input tap $((w / 2)) $((h / 2))
@@ -62,4 +67,13 @@ opened item7
 adb shell am start -n $app/.MainActivity -a android.intent.action.VIEW -d "file://$dir/plan.dxf"
 shot 6-dxf 15
 opened plan.dxf
+# A new system theme makes every activity anew: the app comes back with its drawing.
+was=$(adb shell pidof $app)
+adb shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton
+shot 7-made-anew 25
+if [ "$(adb shell pidof $app)" = "$was" ]; then
+    echo "not made anew"
+elif [ "$(adb logcat -d | grep -cF "opened plan.dxf")" -lt 2 ]; then
+    echo "the drawing did not come back"; exit 1
+fi
 adb shell pidof $app >/dev/null
