@@ -89,6 +89,7 @@ pub mod title_bar;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod updates_ui;
 pub mod viewcube;
+pub mod viewer;
 pub mod vpscale;
 pub mod wblock;
 mod window_edges;
@@ -371,6 +372,8 @@ pub struct CadApp {
     open_error: Option<String>,
     /// Drawings being read on worker threads ([`opening`]).
     pub opening: opening::Opening,
+    /// The touch viewer shown instead of the desktop interface ([`viewer`]; the Android app).
+    pub viewer: Option<viewer::Viewer>,
     /// The Save As dialog's choices while it is open ([`saveas`]).
     pub saveas: Option<saveas::SaveAsState>,
     /// LISP files named at launch that wait for the drawings being read ([`Self::open_lisp_files_after_reads`]).
@@ -556,6 +559,7 @@ impl CadApp {
             status: None,
             open_error: None,
             opening: opening::Opening::default(),
+            viewer: None,
             saveas: None,
             launch_lisp: LaunchLisp::default(),
             integrated_titlebar: false,
@@ -1508,6 +1512,9 @@ impl CadApp {
     /// the buffer is never injected again; the next batch waits for a real `ui` pass to consume
     /// the previous one.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.take_input(ctx, raw);
+        }
         capture::note_raw_geometry(self, ctx, raw);
         // The forwarded window's modifiers hold for the frame its keys go in (Shift+Copy is
         // COPYBASE); the next frame puts the main window's back, before its own changes.
@@ -1564,7 +1571,7 @@ impl CadApp {
         // The settled geometry and ppp of this pass, before drawing and after the frame's saved
         // interface zoom was applied (egui applies a new zoom at the start of a pass).
         capture::note_pass_geometry(self, &ctx);
-        i18n::with_language(self.language(), || self.draw(ui));
+        i18n::with_language(self.language(), || if self.viewer.is_some() { viewer::draw(self, ui) } else { self.draw(ui) });
         if first_pass {
             // The batch reached an actual Ui callback; a discarded pass still consumed it.
             self.synthetic_injected = false;
