@@ -413,7 +413,7 @@ fn take_answer(app: &mut CadApp) -> (Option<u64>, Option<Pending>) {
 }
 
 /// The picture on the system clipboard next to its text, if it has one.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn system_picture() -> Option<egui::ColorImage> {
     let image = arboard::Clipboard::new().ok()?.get_image().ok()?;
     // arboard gives no size before the pixels (they are already in memory here); a picture too large is not copied again into
@@ -424,7 +424,7 @@ fn system_picture() -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.bytes))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 fn system_picture() -> Option<egui::ColorImage> {
     None
 }
