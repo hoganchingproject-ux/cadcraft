@@ -17,6 +17,9 @@ pub struct Options {
     /// Two pixels in world units: shorter dashes are continuous and filled font text uses
     /// screen-size detail. Zero keeps full detail (plots and image/vector exports).
     pub min_dash: f64,
+    /// How many times finer than the screen-size detail of `min_dash` filled font text is drawn: a
+    /// canvas that keeps showing the list while it is zoomed in asks for more than it needs yet.
+    pub text_detail: f64,
     /// Draw text (off for very coarse previews).
     pub text: bool,
     /// Draw lines with their linetypes. Off, every line is drawn whole and continuous, as picking
@@ -78,6 +81,7 @@ impl Default for Options {
             tolerance: 0.001,
             coarser_hatches: &[],
             min_dash: 0.0,
+            text_detail: 1.0,
             text: true,
             linetypes: true,
             fill: true,
