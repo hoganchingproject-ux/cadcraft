@@ -1,0 +1,299 @@
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -125,2 +125,4 @@ pub struct CanvasState {
+     job: Option<rebuild::Job>,
++    /// All of the drawing, for a view that leaves the area `list` was built for (see [`overview`]).
++    overview: overview::Overviews,
+     /// The drawing whose lists get too large when built ahead of the zoom ([`list::Ahead`]).
+@@ -318,2 +320,3 @@ impl CanvasState {
+         self.job = None;
++        self.overview = overview::Overviews::default();
+         if self.list.take().is_none() {
+@@ -1971,2 +1974,3 @@ mod compare;
+ mod images;
++mod overview;
+ mod rebuild;
+diff --git a/crates/ui-egui/src/canvas/list.rs b/crates/ui-egui/src/canvas/list.rs
+--- a/crates/ui-egui/src/canvas/list.rs
++++ b/crates/ui-egui/src/canvas/list.rs
+@@ -112,3 +112,3 @@ impl Ahead {
+     /// to stand two doublings.
+-    const GPU: Ahead = Ahead { curves: 4.0, text: 8.0 };
++    pub(super) const GPU: Ahead = Ahead { curves: 4.0, text: 8.0 };
+     /// The most fill vertices a list may have and the next one still be built ahead (144 MB on the
+@@ -193,2 +193,3 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+                 if !cut && app.canvas.list.is_some() && same_content(&job_key, &key) {
++                    app.canvas.keep_overview();
+                     app.canvas.install(job_key, window, *built);
+@@ -205,5 +206,12 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+     take_in_edit(&mut app.canvas, st, &key);
++    if app.canvas.list.is_none() {
++        app.canvas.drop_overview();
++    }
++    app.canvas.poll_overview(&key, |opts| BuiltOf::of(st, opts));
+     let visible = views.iter().fold(Bounds2::EMPTY, |acc, v| acc.union(&v.0));
+     let inside = app.canvas.window.is_none_or(|w| visible.is_empty() || w.contains_box(&visible));
+-    if app.canvas.list.is_some() && app.canvas.key == key && inside {
++    let view_height = f64::from(xf.rect.height()) / xf.scale.max(1e-300);
++    let served = app.canvas.list.is_some() && app.canvas.key == key && inside;
++    // The list serves the view: once that rests, build one of all the drawing for when it doesn't.
++    if served && (st.space != cadcraft_doc::Space::Model || !app.canvas.wants_overview(&key, ctx)) {
+         return;
+@@ -212,2 +220,5 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+     let view_only = app.canvas.list.is_some() && same_content(&app.canvas.key, &key);
++    if view_only && !inside && app.canvas.show_overview(xf.center, view_height) && app.canvas.key == key {
++        return;
++    }
+     if view_only && app.canvas.job.as_ref().is_some_and(|j| j.serves(&key, &visible)) {
+@@ -217,3 +228,8 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+     // dropping it cancels it.
+-    app.canvas.job = None;
++    if !served {
++        app.canvas.job = None;
++    }
++    if !view_only {
++        app.canvas.drop_overview();
++    }
+     let t0 = crate::now_ms();
+@@ -247,3 +263,3 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+             view_center: xf.center,
+-            view_height: f64::from(xf.rect.height()) / xf.scale.max(1e-300),
++            view_height,
+             model_bg: Rgb(t.canvas.r(), t.canvas.g(), t.canvas.b()),
+@@ -253,4 +269,15 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
+         });
+-        let req = rebuild::Request { doc: st.doc.clone(), space: st.space.clone(), opts: opts.clone(), mesh };
+-        if let Some(job) = rebuild::spawn(req, key, ctx) {
++        let req = rebuild::Request {
++            doc: st.doc.clone(),
++            space: st.space.clone(),
++            opts: opts.clone(),
++            mesh,
++            whole: served.then(|| f64::from(xf.rect.width())),
++        };
++        let job = rebuild::spawn(req, key, ctx);
++        if served {
++            app.canvas.overview.job = job;
++            return;
++        }
++        if let Some(job) = job {
+             app.canvas.job = Some(job);
+@@ -310,2 +337,4 @@ fn take_in_edit(c: &mut super::CanvasState, st: &cadcraft_engine::DocState, key:
+     c.key = to;
++    // It was of the drawing before the edit, also when it is the list just changed.
++    c.drop_overview();
+     // A build started before the edit is of the drawing as it was.
+diff --git a/crates/ui-egui/src/canvas/overview.rs b/crates/ui-egui/src/canvas/overview.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ui-egui/src/canvas/overview.rs
+@@ -0,0 +1,143 @@
++//! All of the drawing, kept ready for when the view leaves what the list was built for.
++//!
++//! A list holds what is near the view it was built for ([`super::list::ensure_list`]). Zoomed out
++//! faster than the next one is built, the rest of the drawing was missing until that was there. So
++//! once the view rests, a list of the whole drawing is built in the background as well, at the
++//! detail that showing it whole needs, and it is drawn instead from the moment the view leaves the
++//! current list until a list for the new view is ready.
++
++use cadcraft_geom::{Bounds2, Vec2};
++use cadcraft_render::{DisplayList, Options};
++
++use super::list::{Ahead, BuiltOf};
++use super::{CanvasState, ListKey, Rgb, Weights, rebuild, same_content};
++use crate::gpu::MeshData;
++
++/// How long the view rests before the overview is built (milliseconds).
++const REST_MS: f64 = 1000.0;
++/// The most points a kept overview may hold (some 350 MB with its vertex data): beyond that the
++/// view waits for its own list as before.
++const MAX_POINTS: usize = 12_000_000;
++
++/// A finished overview, while it is not the list drawn.
++pub(super) struct Overview {
++    key: ListKey,
++    list: DisplayList,
++    built_of: Option<BuiltOf>,
++    mesh: Mesh,
++}
++
++struct Mesh {
++    data: MeshData,
++    origin: Vec2,
++    bg: Rgb,
++    weights: Weights,
++    infinite: Vec<usize>,
++}
++
++#[derive(Default)]
++pub(super) struct Overviews {
++    pub(super) ready: Option<Overview>,
++    pub(super) job: Option<rebuild::Job>,
++    /// The mesh of the overview while its list is the one drawn, to keep it again afterwards.
++    shown: Option<Mesh>,
++    /// The list and window seen last, and since when.
++    rest: Option<(u64, f64)>,
++    /// The drawing whose overview is too large to keep.
++    too_large: Option<u64>,
++}
++
++/// Have `opts` build the drawing, `all` across, whole, as `pixels` across show it.
++pub(super) fn ask(opts: &mut Options, all: &Bounds2, pixels: f64) {
++    let size = all.width().max(all.height());
++    let px = if size.is_finite() && size > 0.0 { size / pixels.max(1.0) } else { 1.0 };
++    let band = 2f64.powi(px.log2().floor().clamp(-1000.0, 1000.0) as i32);
++    // As much finer as the options were already.
++    let ahead = if opts.text_detail > 1.0 { Ahead::GPU } else { Ahead::NONE };
++    ahead.set(opts, band * 0.5);
++    (opts.min_dash, opts.view) = (band * 2.0, None);
++}
++
++impl CanvasState {
++    /// Forget the overview: it is of another drawing, or of this one as it was.
++    pub(super) fn drop_overview(&mut self) {
++        let too_large = self.overview.too_large;
++        self.overview = Overviews { too_large, ..Overviews::default() };
++    }
++
++    /// Take in a finished overview, and drop one the drawing has changed since.
++    pub(super) fn poll_overview(&mut self, key: &ListKey, built_of: impl FnOnce(Options) -> Option<BuiltOf>) {
++        if self.overview.ready.as_ref().is_some_and(|o| !same_content(&o.key, key))
++            || self.overview.job.as_ref().is_some_and(|j| !same_content(&j.key, key))
++        {
++            self.drop_overview();
++        }
++        let Some(job) = &self.overview.job else { return };
++        let built = match job.poll() {
++            rebuild::Poll::Pending => return,
++            rebuild::Poll::Lost => None,
++            rebuild::Poll::Done(built) => Some(built),
++        };
++        let key = job.key;
++        self.overview.job = None;
++        let kept = built.and_then(|b| {
++            let b = *b;
++            let m = b.mesh?;
++            let small = !b.list.truncated && b.list.verts.len().saturating_add(b.list.tris.len()) <= MAX_POINTS;
++            small.then(|| Overview {
++                key,
++                built_of: built_of(Options { cancel: None, ..b.opts }),
++                list: b.list,
++                mesh: Mesh { data: m.data, origin: m.origin, bg: m.bg, weights: m.weights, infinite: m.infinite },
++            })
++        });
++        if kept.is_none() {
++            self.overview.too_large = Some(key.0);
++        }
++        self.overview.ready = kept;
++    }
++
++    /// Whether to start building the overview of the drawing of `key` now; asks `ctx` for a frame
++    /// when it is only a matter of time.
++    pub(super) fn wants_overview(&mut self, key: &ListKey, ctx: &egui::Context) -> bool {
++        let o = &mut self.overview;
++        if self.gpu.is_none() || self.window.is_none() || o.ready.is_some() || o.shown.is_some() || o.job.is_some() || o.too_large == Some(key.0) {
++            return false;
++        }
++        let now = crate::now_ms();
++        let since = match o.rest {
++            Some((of, since)) if of == self.list_gen => since,
++            _ => {
++                o.rest = Some((self.list_gen, now));
++                now
++            }
++        };
++        let left = REST_MS - (now - since);
++        if left > 0.0 {
++            ctx.request_repaint_after(std::time::Duration::from_millis(left as u64 + 1));
++        }
++        left <= 0.0
++    }
++
++    /// The view has left the list drawn: draw the overview instead, if there is one that serves
++    /// a view `view_height` high at `center`.
++    pub(super) fn show_overview(&mut self, center: Vec2, view_height: f64) -> bool {
++        let serves = |o: &Overview| crate::gpu::origin_usable(o.mesh.origin, &o.list.bounds, center, view_height);
++        let Some(o) = self.overview.ready.take_if(|o| serves(o)) else { return false };
++        let data = o.mesh.data.share();
++        let mesh =
++            rebuild::BuiltMesh { data, origin: o.mesh.origin, bg: o.mesh.bg, weights: o.mesh.weights, infinite: o.mesh.infinite.clone(), ms: 0.0 };
++        let build_ms = self.build_ms;
++        self.install(o.key, None, rebuild::Built { opts: Options::default(), list: o.list, build_ms, mesh: Some(mesh) });
++        self.built_of = o.built_of;
++        self.overview.shown = Some(o.mesh);
++        true
++    }
++
++    /// The list drawn is about to be replaced: when it is the overview, keep it for the next time.
++    pub(super) fn keep_overview(&mut self) {
++        if let (Some(mesh), Some(list)) = (self.overview.shown.take(), self.list.take()) {
++            self.overview.ready = Some(Overview { key: self.key, list, built_of: self.built_of.take(), mesh });
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/canvas/rebuild.rs b/crates/ui-egui/src/canvas/rebuild.rs
+--- a/crates/ui-egui/src/canvas/rebuild.rs
++++ b/crates/ui-egui/src/canvas/rebuild.rs
+@@ -34,2 +34,5 @@ pub(super) struct Request {
+     pub mesh: Option<MeshRequest>,
++    /// Build all of the drawing, at the detail this many pixels across need to show it whole
++    /// ([`super::overview`]), in place of what `opts` says of that.
++    pub whole: Option<f64>,
+ }
+@@ -51,2 +54,4 @@ pub(super) struct MeshRequest {
+ pub(super) struct Built {
++    /// What it was built with ([`Request::whole`] changes them).
++    pub opts: Options,
+     pub list: DisplayList,
+@@ -113,4 +118,11 @@ fn run(req: Request) -> Option<Built> {
+ /// [`crate::gpu::build_mesh_until`]) and before any buffers are made from that.
+-fn run_until(req: Request, mut cancelled: impl FnMut(&Options) -> bool) -> Option<Built> {
++fn run_until(mut req: Request, mut cancelled: impl FnMut(&Options) -> bool) -> Option<Built> {
+     let t0 = crate::now_ms();
++    if let Some(pixels) = req.whole {
++        let all = req.doc.extents(&req.space);
++        super::overview::ask(&mut req.opts, &all, pixels);
++        if let Some(m) = &mut req.mesh {
++            (m.view_center, m.view_height) = (all.center(), all.width().max(all.height()));
++        }
++    }
+     let list = cadcraft_render::build(&req.doc, &req.space, &req.opts);
+@@ -138,3 +150,3 @@ fn run_until(req: Request, mut cancelled: impl FnMut(&Options) -> bool) -> Optio
+     };
+-    Some(Built { list, build_ms, mesh })
++    Some(Built { opts: req.opts, list, build_ms, mesh })
+ }
+@@ -205,2 +217,3 @@ mod tests {
+             }),
++            whole: None,
+         };
+@@ -225,3 +238,3 @@ mod tests {
+         let opts = Options { cancel: Some(Arc::new(AtomicBool::new(true))), ..Default::default() };
+-        let req = Request { doc: Arc::new(Drawing::new_imperial()), space: Space::Model, opts, mesh: None };
++        let req = Request { doc: Arc::new(Drawing::new_imperial()), space: Space::Model, opts, mesh: None, whole: None };
+         assert!(run(req).is_none());
+@@ -248,2 +261,3 @@ mod tests {
+             }),
++            whole: None,
+         };
+diff --git a/crates/ui-egui/src/gpu.rs b/crates/ui-egui/src/gpu.rs
+--- a/crates/ui-egui/src/gpu.rs
++++ b/crates/ui-egui/src/gpu.rs
+@@ -129,2 +129,3 @@ pub struct MeshData {
+ /// GPU buffers made ahead of the frame that draws them.
++#[derive(Clone)]
+ struct Uploaded {
+@@ -151,2 +152,8 @@ impl MeshData {
+ 
++    /// The same mesh once more, sharing its buffers once they are made ([`MeshData::upload_now`]).
++    pub fn share(&self) -> MeshData {
++        let [lines, tris, quads] = [&self.lines, &self.tris, &self.quads].map(Clone::clone);
++        MeshData { lines, tris, quads, breaks: self.breaks.clone(), uploaded: self.uploaded.clone() }
++    }
++
+     pub fn line_vertices(&self) -> usize {
+@@ -545,2 +552,3 @@ pub const IDENTITY_XFORM: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+ 
++#[derive(Clone)]
+ struct Batch {
