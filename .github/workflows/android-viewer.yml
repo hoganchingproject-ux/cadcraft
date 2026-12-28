@@ -30,7 +30,7 @@ jobs:
         with:
           path: .keystore
           key: android-viewer-key
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -47,6 +47,15 @@ jobs:
           mkdir -p .keystore
           bash apps/cadcraft-android/android/build-apk.sh out/CADCraft-Viewer.apk aarch64-linux-android
           bash apps/cadcraft-android/android/build-apk.sh out/emulator.apk x86_64-linux-android
+      # Also after a failure: what is compiled need not be compiled again.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/*/release
+          key: android-viewer-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - uses: actions/upload-artifact@v4
         with:
           name: CADCraft-Viewer
