@@ -1,0 +1,214 @@
+diff --git a/crates/engine/src/cmd/layer/setbylayer.rs b/crates/engine/src/cmd/layer/setbylayer.rs
+--- a/crates/engine/src/cmd/layer/setbylayer.rs
++++ b/crates/engine/src/cmd/layer/setbylayer.rs
+@@ -153,2 +153,13 @@ fn would_change(e: &Entity, props: Props, by_block: bool) -> bool {
+ 
++/// The block definition `e` draws: a reference's, or the one a dimension is made of when that is an
++/// ordinary block (some programs write them so) and not one CADCraft draws again itself (`*D12`).
++fn named_block<'a>(d: &'a cadcraft_doc::Drawing, e: &Entity) -> Option<&'a cadcraft_doc::Block> {
++    let name = match &e.kind {
++        EntityKind::Insert(i) => &i.block,
++        EntityKind::Dimension(dm) => dm.block.as_ref().filter(|n| !n.starts_with('*'))?,
++        _ => return None,
++    };
++    d.block(name).map(AsRef::as_ref)
++}
++
+ /// Most block definitions one run walks: a nesting loop or a pathological drawing stops here. A
+@@ -195,4 +206,3 @@ pub(super) fn run_setbylayer(s: &mut Session, p: &Value) -> Result<Value> {
+         }
+-        if let (true, EntityKind::Insert(i)) = (include_blocks, &e.kind)
+-            && let Some(b) = d.block(&i.block)
++        if let (true, Some(b)) = (include_blocks, named_block(d, e))
+             && seen_blocks.insert(b.name.clone())
+@@ -227,4 +237,3 @@ pub(super) fn run_setbylayer(s: &mut Session, p: &Value) -> Result<Value> {
+             }
+-            if let EntityKind::Insert(i) = &e.kind
+-                && let Some(nested) = d.block(&i.block)
++            if let Some(nested) = named_block(d, e)
+                 && seen_blocks.insert(nested.name.clone())
+diff --git a/crates/engine/src/cmd/props.rs b/crates/engine/src/cmd/props.rs
+--- a/crates/engine/src/cmd/props.rs
++++ b/crates/engine/src/cmd/props.rs
+@@ -1151,2 +1151,3 @@ fn run_rename(s: &mut Session, p: &Value) -> Result<Value> {
+         }
++        "block" if from.trim() == "*" => return Ok(json!({ "renamed": rename::all_blocks(s, &to)? })),
+         "block" => rename::block(s, &from, &to)?,
+diff --git a/crates/engine/src/cmd/props/rename.rs b/crates/engine/src/cmd/props/rename.rs
+--- a/crates/engine/src/cmd/props/rename.rs
++++ b/crates/engine/src/cmd/props/rename.rs
+@@ -2,2 +2,3 @@
+ 
++use std::collections::{BTreeMap, HashSet};
+ use std::sync::Arc;
+@@ -133,2 +134,89 @@ pub(super) fn block(s: &mut Session, from: &str, to: &str) -> Result<()> {
+ 
++/// Rename every block at once: its new name is `pattern` with the old one in place of the `*` (as
++/// the RENAME dialog takes `*` and `A-*`), and everything that names one follows in a single pass.
++/// One by one, each of ten thousand blocks meant going through all the objects of all of them.
++/// Left as they are: anonymous blocks, external references and what came with them, arrowheads
++/// (dimensions find them by name), and those named that way already. Returns how many were renamed.
++pub(super) fn all_blocks(s: &mut Session, pattern: &str) -> Result<usize> {
++    let (pre, post) = pattern.trim().split_once('*').ok_or_else(|| bad("rename", "the new name needs a `*` where the old one goes"))?;
++    if !valid_name(&format!("{pre}X{post}")) || (pre.is_empty() && post.is_empty()) {
++        return Err(bad("rename", "invalid block name"));
++    }
++    if s.state()?.edited_key().is_some() || s.state()?.doc.refedit.is_some() {
++        return Err(bad("rename", "close the block being edited first"));
++    }
++    let before = s.state()?.doc.clone();
++    let lower = |n: &str| n.to_lowercase();
++    let (low_pre, low_post) = (lower(pre), lower(post));
++    let arrowhead = |n: &str| crate::properties::ARROWHEADS.iter().any(|(a, _)| a.eq_ignore_ascii_case(n));
++    let mut new: BTreeMap<&str, String> = BTreeMap::new();
++    for (key, b) in &before.blocks {
++        let named = lower(key).starts_with(&low_pre) && lower(key).ends_with(&low_post);
++        let xref = b.xref_path.is_some() || cadcraft_doc::foreign::xref_dependent(key);
++        if !(key.starts_with('*') || b.anonymous || xref || named || arrowhead(key)) {
++            new.insert(key, format!("{pre}{key}{post}"));
++        }
++    }
++    // Every name first: nothing is changed when one can't be.
++    let taken: HashSet<String> = before.blocks.keys().filter(|k| !new.contains_key(k.as_str())).map(|k| lower(k)).collect();
++    for (from, to) in &new {
++        if !valid_name(to) {
++            return Err(bad("rename", format!("the new name of block `{from}` would be too long")));
++        }
++        if taken.contains(&lower(to)) {
++            return Err(bad("rename", format!("a block `{to}` already exists")));
++        }
++    }
++    if new.is_empty() {
++        return Ok(0);
++    }
++    // Any spelling of a name finds its block, as in the drawing itself.
++    let to_of = |name: &str| new.get(name).or_else(|| block_entry(&before, name).and_then(|(key, _)| new.get(key.as_str())));
++    let d = s.doc_mut()?;
++    for (from, to) in &new {
++        let Some(mut b) = d.blocks.remove(*from) else { continue };
++        if d.block(from).is_none() {
++            Foreign::rename_shared(&mut d.foreign, &["BLOCK_RECORD", "BLOCK", "ENDBLK"], from, to);
++        }
++        let own = Arc::make_mut(&mut b);
++        own.name.clone_from(to);
++        if let Some(a) = &mut own.array {
++            for name in std::iter::once(&mut a.source).chain(a.replaced.iter_mut().map(|r| &mut r.block)) {
++                if let Some(to) = to_of(name) {
++                    name.clone_from(to);
++                }
++            }
++        }
++        d.blocks.insert(to.clone(), b);
++    }
++    let named = |k: &EntityKind| match k {
++        EntityKind::Insert(i) => to_of(&i.block),
++        EntityKind::Dimension(dm) => dm.block.as_deref().and_then(to_of),
++        EntityKind::MLeader(m) => m.block.as_ref().and_then(|b| to_of(&b.block)),
++        _ => None,
++    };
++    let fix = |k: &mut EntityKind| {
++        let Some(to) = named(k).cloned() else { return };
++        match k {
++            EntityKind::Insert(i) => i.block = to,
++            EntityKind::Dimension(dm) => dm.block = Some(to),
++            EntityKind::MLeader(m) => m.block.iter_mut().for_each(|b| b.block.clone_from(&to)),
++            _ => {}
++        }
++    };
++    repoint(d, &|k| named(k).is_some(), &fix)?;
++    let insname = d.header.str("INSNAME", "");
++    if let Some(to) = to_of(&insname) {
++        d.header.set_str("INSNAME", to);
++    }
++    for ds in &mut d.dim_styles {
++        for a in [&mut ds.arrow_block, &mut ds.arrow_block1, &mut ds.arrow_block2] {
++            if let Some(to) = to_of(a) {
++                a.clone_from(to);
++            }
++        }
++    }
++    Ok(new.len())
++}
++
+ /// Rename a multileader style, a table style, a named view or a named UCS.
+@@ -560,3 +648,5 @@ impl Interactive for RenameM {
+                 let invalid = match *table {
+-                    "vport" | "block" => name.starts_with('*'),
++                    // `*` alone is all of them ([`all_blocks`]).
++                    "block" => name.starts_with('*') && name != "*",
++                    "vport" => name.starts_with('*'),
+                     "linetype" | "material" | "plotstyle" => logical(&name),
+@@ -586,2 +676,3 @@ impl Interactive for RenameM {
+                 let name = match stored(s.doc()?, table, &name) {
++                    _ if *table == "block" && name == "*" => name,
+                     Some(n) => n,
+@@ -607,2 +698,10 @@ impl Interactive for RenameM {
+                 };
++                if *table == "block" && old == "*" {
++                    match all_blocks(s, &name) {
++                        Ok(n) => s.echo(format!("{n} blocks renamed.")),
++                        Err(EngineError::BadParams { msg, .. }) => s.echo(msg),
++                        Err(e) => return Err(e),
++                    }
++                    return Ok(Step::Done);
++                }
+                 // AutoCAD 2024's messages, each ending the command (measured; for materials and
+diff --git a/crates/engine/src/lisp.rs b/crates/engine/src/lisp.rs
+--- a/crates/engine/src/lisp.rs
++++ b/crates/engine/src/lisp.rs
+@@ -79,2 +79,6 @@ pub struct Env {
+     pub tblnext: HashMap<String, usize>,
++    /// The records of the table read last, for the drawing they were read from: a routine goes
++    /// through a table one `tblnext` at a time, and each read all of it (minutes for ten thousand
++    /// blocks).
++    pub(crate) table: Option<drawing::TableRead>,
+     /// A block definition `entmake` has begun (a BLOCK list) and not yet ended (ENDBLK): the
+@@ -106,2 +110,3 @@ impl Default for Env {
+             tblnext: HashMap::new(),
++            table: None,
+             pending_block: None,
+diff --git a/crates/engine/src/lisp/drawing.rs b/crates/engine/src/lisp/drawing.rs
+--- a/crates/engine/src/lisp/drawing.rs
++++ b/crates/engine/src/lisp/drawing.rs
+@@ -2191,2 +2191,29 @@ fn table_records_with(ctx: &Ctx<'_>, d: &cadcraft_doc::Drawing, table: &str) ->
+ 
++/// The records of a table as last read ([`table_records_kept`]).
++pub(crate) struct TableRead {
++    table: String,
++    /// The drawing they are of, not kept alive, and how many applications were registered.
++    doc: std::sync::Weak<cadcraft_doc::Drawing>,
++    revision: u64,
++    regapps: usize,
++    records: std::rc::Rc<Vec<Value>>,
++}
++
++/// [`table_records_with`], read once while the drawing stays as it is.
++fn table_records_kept(ctx: &mut Ctx<'_>, table: &str) -> Option<std::rc::Rc<Vec<Value>>> {
++    let st = ctx.s.state().ok()?;
++    let (doc, revision, regapps) = (std::sync::Arc::downgrade(&st.doc), st.revision, ctx.env.regapps.len());
++    if let Some(t) = &ctx.env.table
++        && t.table == table
++        && t.revision == revision
++        && t.regapps == regapps
++        && t.doc.ptr_eq(&doc)
++    {
++        return Some(t.records.clone());
++    }
++    let records = std::rc::Rc::new(table_records_with(ctx, ctx.s.doc().ok()?, table));
++    ctx.env.table = Some(TableRead { table: table.to_string(), doc, revision, regapps, records: records.clone() });
++    Some(records)
++}
++
+ fn record_name(r: &Value) -> String {
+@@ -2199,4 +2226,3 @@ pub fn tblsearch(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+     let name = string(&a[1])?;
+-    let Ok(d) = ctx.s.doc() else { return Ok(Flow::Value(Value::Nil)) };
+-    let records = table_records_with(ctx, d, &table);
++    let Some(records) = table_records_kept(ctx, &table) else { return Ok(Flow::Value(Value::Nil)) };
+     // The exact spelling first: block names can differ only by case.
+@@ -2216,4 +2242,3 @@ pub fn tblnext(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+     let rewind = a.get(1).is_some_and(|v| !v.is_nil());
+-    let Ok(d) = ctx.s.doc() else { return Ok(Flow::Value(Value::Nil)) };
+-    let records = table_records_with(ctx, d, &table);
++    let Some(records) = table_records_kept(ctx, &table) else { return Ok(Flow::Value(Value::Nil)) };
+     let i = if rewind { 0 } else { ctx.env.tblnext.get(&table).copied().unwrap_or(0) };
