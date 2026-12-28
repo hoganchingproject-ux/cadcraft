@@ -1,0 +1,33 @@
+[package]
+name = "cadcraft-android"
+description = "CADCraft Viewer for Android: open, look at and measure DWG and DXF drawings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+publish = false
+
+# The workspace's lints, but for `unsafe_code`: the entry points Android calls by name need
+# `#[unsafe(no_mangle)]`, and JNI hands over raw pointers (`src/android.rs`).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+
+[lib]
+# The activity loads the cdylib; the rest of the workspace checks the rlib.
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+cadcraft-engine = { workspace = true }
+cadcraft-io = { workspace = true }
+cadcraft-ui-egui = { workspace = true }
+android_logger = { version = "0.15", default-features = false }
+eframe = { workspace = true, features = ["wgpu", "android-native-activity"] }
+egui = { workspace = true }
+jni = "0.22"
+log = { workspace = true }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
