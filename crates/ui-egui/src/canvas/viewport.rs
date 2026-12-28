@@ -97,6 +97,7 @@ pub(super) struct VpFrame {
 pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Context) -> Option<VpFrame> {
     let (lwdisplay, transparency) = (app.session.settings.lwdisplay, app.session.settings.transparency_display);
     let stencil = stencil_clip(app);
+    let ahead = app.session.state().map_or(super::list::Ahead::NONE, |st| super::list::Ahead::of(&app.canvas, st.uid));
     let c = &mut app.canvas.vp;
     let Some((st, (h, vp, clip))) = app.session.state().ok().and_then(|st| Some((st, split_viewport(st, stencil)?))) else {
         // Not working in a viewport drawn apart: let the geometry go.
@@ -137,10 +138,11 @@ pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Con
         // The viewport with half its larger side of margin all round: panning by up to that much
         // only moves the geometry.
         let area = rect.expand(rect.width().max(rect.height()) * 0.5);
-        let opts = cadcraft_render::Options {
-            tolerance: 2f64.powi(band) * 0.5,
-            coarser_hatches: &[],
+        let mut opts = cadcraft_render::Options {
+            tolerance: 2f64.powi(band) * 0.5 / ahead.curves,
+            coarser_hatches: ahead.hatches(),
             min_dash: 2f64.powi(band) * 2.0,
+            text_detail: ahead.text,
             text: true,
             linetypes: true,
             fill: true,
@@ -157,7 +159,13 @@ pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Con
             view_twist: 0.0,
             view_center: cadcraft_geom::Vec2::ZERO,
         };
-        c.list = cadcraft_render::viewport_content(&st.doc, &st.space, h, area, &opts);
+        let mut list = cadcraft_render::viewport_content(&st.doc, &st.space, h, area, &opts);
+        if app.canvas.too_much_ahead(st.uid, &opts, &list) {
+            super::list::Ahead::NONE.set(&mut opts, 2f64.powi(band) * 0.5);
+            list = cadcraft_render::viewport_content(&st.doc, &st.space, h, area, &opts);
+        }
+        let c = &mut app.canvas.vp;
+        c.list = list;
         c.key = Some(key);
         c.view = view;
         c.twist = vp.view_twist();
