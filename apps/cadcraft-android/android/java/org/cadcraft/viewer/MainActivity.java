@@ -9,10 +9,13 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * Shows the viewer (the native library) and gives it the drawings to open: those chosen in
@@ -66,9 +69,15 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
+    /** Open what another app opens or shares with this one. */
     private void view(Intent intent) {
-        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())) {
+        if (intent == null) {
+            return;
+        }
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
             fetch(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            fetch((Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM));
         }
     }
 
@@ -107,7 +116,31 @@ public final class MainActivity extends NativeActivity {
                 out.write(part, 0, n);
             }
         }
-        return to;
+        return typed(to);
+    }
+
+    /** The library goes by the name's ending; some apps leave it out, so the contents give it. */
+    private static File typed(File f) throws IOException {
+        String name = f.getName().toLowerCase(Locale.ROOT);
+        if (name.endsWith(".dwg") || name.endsWith(".dxf")) {
+            return f;
+        }
+        byte[] start = new byte[4096];
+        int n;
+        try (InputStream in = new FileInputStream(f)) {
+            n = in.read(start);
+        }
+        String text = new String(start, 0, Math.max(n, 0), StandardCharsets.ISO_8859_1);
+        String ending;
+        if (text.matches("(?s)AC(10|1\\.|2\\.).*")) {
+            ending = ".dwg";
+        } else if (text.startsWith("AutoCAD Binary DXF") || text.contains("SECTION")) {
+            ending = ".dxf";
+        } else {
+            throw new IOException(f.getName() + " is not a DWG or DXF drawing");
+        }
+        File to = new File(f.getParentFile(), f.getName() + ending);
+        return f.renameTo(to) ? to : f;
     }
 
     /** The file's own name, without anything that would lead out of the folder. */
