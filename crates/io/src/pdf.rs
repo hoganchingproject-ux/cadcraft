@@ -815,6 +815,7 @@ fn sheet(d: &Drawing, space: &Space, o: &PdfOptions) -> Result<SheetPage> {
         tolerance: 0.001,
         coarser_hatches: COARSER_HATCHES,
         min_dash: 0.0,
+        text_detail: 1.0,
         text: true,
         linetypes: true,
         fill: true,
