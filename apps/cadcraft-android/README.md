@@ -10,5 +10,6 @@ It never changes or saves a drawing, and has no network access.
   still move and zoom.
 
 The interface is `crates/ui-egui/src/viewer.rs`; this app puts it in an Android activity.
-`android/build-apk.sh OUT.apk` builds it, and `android/try-out.sh` opens a drawing on an emulated
+DWG files are read by a program of their own in the APK (`src/dwg_worker.rs`), so a file that breaks
+the reader does not end the app. `android/build-apk.sh OUT.apk` builds it, and `android/try-out.sh` opens a drawing on an emulated
 phone. Android 9 or later, 64-bit ARM.
