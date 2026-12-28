@@ -17,6 +17,13 @@ key=${ANDROID_KEYSTORE:-$HOME/.cadcraft-viewer.keystore}
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
+# The quick steps come first: what is wrong with them shows before the long build.
+mkdir -p "$work/classes" "$work/apk"
+javac --release 8 -Xlint:-options -classpath "$platform/android.jar" -d "$work/classes" $(find "$here/java" -name '*.java')
+"$tools/d8" --release --min-api $api --lib "$platform/android.jar" --output "$work/apk" $(find "$work/classes" -name '*.class')
+"$tools/aapt2" link -o "$work/base.apk" -I "$platform/android.jar" --manifest "$here/AndroidManifest.xml" \
+    --version-code "${VERSION_CODE:-1}" --version-name "$version"
+
 for target in "${targets[@]}"; do
     case $target in
         aarch64-linux-android) abi=arm64-v8a ;;
@@ -33,11 +40,6 @@ for target in "${targets[@]}"; do
     "$bin/llvm-strip" -o "$work/apk/lib/$abi/libcadcraft_android.so" "${CARGO_TARGET_DIR:-$root/target}/$target/release/libcadcraft_android.so"
 done
 
-mkdir -p "$work/classes"
-javac -source 11 -target 11 -Xlint:-options -bootclasspath "$platform/android.jar" -d "$work/classes" $(find "$here/java" -name '*.java')
-"$tools/d8" --release --min-api $api --lib "$platform/android.jar" --output "$work/apk" $(find "$work/classes" -name '*.class')
-"$tools/aapt2" link -o "$work/base.apk" -I "$platform/android.jar" --manifest "$here/AndroidManifest.xml" \
-    --version-code "${VERSION_CODE:-1}" --version-name "$version"
 # Libraries are stored, not packed: Android maps them from the APK.
 (cd "$work/apk" && zip -q "$work/base.apk" classes.dex && zip -q -0 -r "$work/base.apk" lib)
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
