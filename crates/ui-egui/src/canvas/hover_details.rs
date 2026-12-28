@@ -128,7 +128,7 @@ pub(crate) fn path_len(points: &[cadcraft_geom::Vec3], closed: bool) -> f64 {
 }
 
 /// The card's title and rows for object `h`, with the polyline segment under `at` (world).
-pub(super) fn describe(app: &CadApp, h: Handle, at: Option<Vec2>) -> Option<(String, Vec<(String, String)>, Option<usize>)> {
+pub(crate) fn describe(app: &CadApp, h: Handle, at: Option<Vec2>) -> Option<(String, Vec<(String, String)>, Option<usize>)> {
     let doc = app.session.doc().ok()?;
     let e = doc.entity(h)?;
     let f = Fmt::of(app);
