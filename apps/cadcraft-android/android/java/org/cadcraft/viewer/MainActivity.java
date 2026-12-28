@@ -61,6 +61,11 @@ public final class MainActivity extends NativeActivity {
         });
     }
 
+    /** The program that reads DWG files. Called by the library, on its own thread. */
+    public String worker() {
+        return getApplicationInfo().nativeLibraryDir + "/libdwg_worker.so";
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
