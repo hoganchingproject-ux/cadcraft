@@ -21,7 +21,11 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/apk"
 javac --release 8 -Xlint:-options -classpath "$platform/android.jar" -d "$work/classes" $(find "$here/java" -name '*.java')
 "$tools/d8" --release --min-api $api --lib "$platform/android.jar" --output "$work/apk" $(find "$work/classes" -name '*.class')
-"$tools/aapt2" link -o "$work/base.apk" -I "$platform/android.jar" --manifest "$here/AndroidManifest.xml" \
+mkdir -p "$work/res"; cp -r "$here/res/." "$work/res"
+mkdir -p "$work/res/drawable-nodpi"
+cp "$root/assets/app-icon/hicolor/512x512/apps/ai.storyteller.cadcraft.png" "$work/res/drawable-nodpi/cadcraft.png"
+"$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
+"$tools/aapt2" link -o "$work/base.apk" "$work/res.zip" -I "$platform/android.jar" --manifest "$here/AndroidManifest.xml" \
     --version-code "${VERSION_CODE:-1}" --version-name "$version"
 
 for target in "${targets[@]}"; do
