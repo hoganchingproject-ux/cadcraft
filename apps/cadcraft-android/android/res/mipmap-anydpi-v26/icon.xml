@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CADCraft's icon with a phone over it in half tone. The launcher cuts it to its own shape. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/icon_back" />
+    <foreground android:drawable="@drawable/icon_front" />
+</adaptive-icon>
