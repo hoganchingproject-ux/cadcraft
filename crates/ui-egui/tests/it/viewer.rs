@@ -321,3 +321,53 @@ fn a_drawing_is_first_shown_as_wide_as_it_was_saved_also_on_a_narrow_screen() {
     }
     assert_eq!(height(&h), tall);
 }
+
+/// The list of layouts opens over the drawing, where a finger otherwise moves that.
+#[test]
+fn the_model_is_chosen_from_the_list_with_a_finger() {
+    let (mut h, _files, _) = viewer();
+    h.state_mut().session.execute("layout.new", &json!({ "name": "Sheet" })).unwrap();
+    h.state_mut().session.execute("layout.set", &json!({ "name": "Sheet" })).unwrap();
+    h.run_steps(3);
+    let on = |h: &Harness<'static, CadApp>| h.state().session.state().unwrap().space.layout().map(str::to_string);
+    let list = h.get_by_label("Layout").rect().center();
+    for (name, shown) in [("Model", None), ("Sheet", Some("Sheet"))] {
+        tap(&mut h, list);
+        h.run_steps(3);
+        let row = h.get_all_by_label(name).map(|n| n.rect()).find(|r| r.top() > list.y + 20.0).unwrap().center();
+        assert!(h.state().canvas.rect.unwrap().contains(row), "it lies over the drawing");
+        tap(&mut h, row);
+        h.run_steps(3);
+        assert_eq!(on(&h).as_deref(), shown);
+    }
+    // Beside the open list a tap only closes it.
+    tap(&mut h, list);
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    let view = h.state().session.state().unwrap().view();
+    let beside = h.state().canvas.rect.unwrap().left_bottom() + vec2(20.0, -20.0);
+    tap(&mut h, beside);
+    h.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    let app = h.state();
+    assert_eq!((on(&h).as_deref(), app.session.state().unwrap().view()), (Some("Sheet"), view));
+    assert!(app.session.selection().is_empty() && app.session.pending_window.is_none() && app.viewer.as_ref().unwrap().info.is_none());
+    // Nor does it place a point while measuring.
+    h.get_by_label("Measure").click();
+    h.run_steps(2);
+    tap(&mut h, list);
+    h.run_steps(3);
+    tap(&mut h, beside);
+    h.run_steps(3);
+    h.get_by_label("Touch the first point");
+    assert!(h.state().status.is_none(), "{:?}", h.state().status);
+    h.get_by_label("Measure").click();
+    h.run_steps(2);
+    // And then the drawing is the finger's again.
+    let from = pos2(300.0, 250.0);
+    fingers(&mut h, &[(0, TouchPhase::Start, from)]);
+    fingers(&mut h, &[(0, TouchPhase::Move, from + vec2(80.0, 0.0))]);
+    fingers(&mut h, &[(0, TouchPhase::End, from + vec2(80.0, 0.0))]);
+    h.run_steps(1);
+    assert_ne!(h.state().session.state().unwrap().view(), view);
+}
