@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- build-apk.sh puts CADCraft's own icon here as cadcraft.png. Inset so that no shape a
+         launcher cuts takes off a corner of the set square. -->
+    <item>
+        <inset android:inset="15.74%">
+            <bitmap android:src="@drawable/cadcraft" android:gravity="fill" android:mipMap="true" />
+        </inset>
+    </item>
+    <item android:drawable="@drawable/phone" />
+</layer-list>
