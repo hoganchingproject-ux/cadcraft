@@ -140,6 +140,10 @@ impl Viewer {
     pub fn take_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
         raw.events.retain(|e| match e {
+            // An open list, such as that of the layouts, lies over the drawing.
+            egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if self.fingers.at.is_empty() && egui::Popup::is_any_open(ctx) => {
+                self.beside_list(ctx, *pos)
+            }
             egui::Event::Touch { id, phase, pos, .. } => !self.touch(id.0, *phase, *pos, now),
             egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::PointerGone => !self.fingers.ours,
             _ => true,
@@ -148,6 +152,22 @@ impl Viewer {
         if !self.fingers.at.is_empty() || !self.did.is_empty() {
             ctx.request_repaint();
         }
+    }
+
+    /// The first finger goes down while a list is open: on what lies above the drawing it is
+    /// egui's, and on the drawing it closes the list and does nothing more. Returns whether egui is
+    /// to hear of it.
+    fn beside_list(&mut self, ctx: &egui::Context, pos: Pos2) -> bool {
+        let above = ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background);
+        let f = &mut self.fingers;
+        f.ours = !above && self.area.is_some_and(|a| a.contains(pos));
+        if f.ours {
+            // As the rest of a gesture whose other fingers are up: it neither taps nor places.
+            f.several = true;
+            egui::Popup::close_all(ctx);
+            ctx.request_repaint();
+        }
+        !f.ours
     }
 
     /// Follow one finger. Returns whether it is on the drawing.
