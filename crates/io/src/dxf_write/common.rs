@@ -331,20 +331,24 @@ fn contents_chunks(encoded: &str) -> Vec<String> {
     out
 }
 
-/// The background mask of multiline text (groups 90, 63/421 and 45), an MTEXT entity's or a
+/// The background mask and text frame of multiline text (groups 90, 63/421 and 45), an MTEXT entity's or a
 /// multiline attribute's.
 pub(super) fn background_tags(w: &mut W, t: &MText) {
     // Why: Strict DXF parsers (e.g. AutoCAD 2027) reject conditional MTEXT background tags
     // (63/421/45) when group 90 disables the mask or color bit; emit only tags active for
-    // the current bitmask.
+    // the current bitmask. Group 45 sizes a frame too.
     let Some(bg) = &t.background else { return };
-    let mask = bg.mask & 0x03;
+    let mask = bg.mask & 0x13;
     if mask == 0 {
         return;
     }
     w.i(90, i64::from(mask));
     let uses_window_bg = (mask & 2) != 0;
-    if !uses_window_bg && let Some(c) = bg.color {
+    // A frame alone has no fill colour.
+    if mask & 3 != 0
+        && !uses_window_bg
+        && let Some(c) = bg.color
+    {
         match c {
             Color::True(rgb) => {
                 w.i(63, i64::from(cadcraft_color::nearest_aci(rgb)));
@@ -354,7 +358,10 @@ pub(super) fn background_tags(w: &mut W, t: &MText) {
         }
     }
     let scale = if bg.scale.is_finite() { bg.scale.clamp(1.0, 5.0) } else { 1.5 };
-    w.f(45, scale);
+    // Whether every strict parser takes 45 with a frame alone isn't known: leave the default unsaid.
+    if mask & 3 != 0 || scale != 1.5 {
+        w.f(45, scale);
+    }
 }
 
 /// A multiline attribute's groups after its own (DXF 2007 and later): attribute type 2 (ATTRIB)
@@ -364,7 +371,9 @@ pub(super) fn multiline_tags(w: &mut W, a: &Attrib, attdef: bool) {
     let Some(m) = a.multiline_text() else { return };
     w.i(71, if attdef { 4 } else { 2 });
     w.i(72, if attdef { 0 } else { 1 });
-    w.p(11, a.text.align_pt.unwrap_or(a.text.insert));
+    // The point as read while the attribute is unchanged (#4174).
+    let read = a.single_line_as_read().and_then(|s| s.align);
+    w.p(11, read.unwrap_or(a.text.align_pt.unwrap_or(a.text.insert)));
     w.s(101, "Embedded Object");
     w.p(10, m.insert);
     w.f(40, m.height);
@@ -702,7 +711,10 @@ pub(super) fn text_tags(
     };
     w.p(10, insert);
     w.f(40, t.height);
-    w.s(1, crate::dxf_read::mtext_dxf::encode_line(&t.value));
+    // A multiline attribute (2007 and later) keeps the string it was read with while unchanged:
+    // AutoCAD's first line, not the whole value (#4174).
+    let read_line = attrib.filter(|(_, v)| *v >= Version::R2007).and_then(|(a, _)| a.single_line_as_read());
+    w.s(1, crate::dxf_read::mtext_dxf::encode_line(read_line.map_or(&t.value, |s| &s.line)));
     if t.rotation != 0.0 {
         w.f(50, t.rotation.to_degrees());
     }

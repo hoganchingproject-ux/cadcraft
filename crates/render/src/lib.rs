@@ -163,6 +163,8 @@ struct Ctx<'a> {
     /// The entities drawn are a dimension's block: its POINT objects are the dimension's
     /// definition points, drawn as dots whatever the point style (`PDMODE`).
     dim_block: bool,
+    /// The viewport being drawn, when drawing views name it: it shows no other view (#5428).
+    views_of: Option<Handle>,
     /// The entities drawn are proxy graphics: a text in them may lean further than ordinary text, as the matrices
     /// of the picture turn and stretch it.
     proxy: bool,
@@ -1148,6 +1150,7 @@ fn objects_at(store: &cadcraft_doc::EntityStore, places: Vec<usize>) -> Option<V
 
 mod blocks;
 pub use blocks::{BlockGrid, attribute_shown, block_grid};
+mod curves;
 mod dim_block;
 mod dim_draw;
 mod display;
@@ -1160,6 +1163,7 @@ mod text_entity;
 mod update;
 mod viewports;
 
+pub use curves::{Curve, CurvePiece, KeptCurve};
 pub use dim_block::dim_block_entities;
 pub use dim_draw::{DimensionRoom, dim_text, dimension_in, dimension_in_space, dimension_past_its_box, dimension_room};
 pub use display::{DImage, DPrim, DisplayList, Kind, MAX_TRANSPARENCY, NO_LAYER, PlotText, Tone, VIEWPORT_CONTENT, alpha};

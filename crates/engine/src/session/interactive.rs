@@ -1,4 +1,4 @@
-use crate::DisplayOnly;
+use crate::{DisplayOnly, EnteredZ, PointHeight};
 
 use super::{
     Arc, Drag, Drawing, EngineError, Entity, Handle, Input, Origin, PendingInput, PendingWindow, Prompt, Result, Running, Session, Snapshot, Space,
@@ -68,7 +68,10 @@ impl Session {
         self.last_polar = None;
         self.pick_hint = None;
         if self.running.is_some() {
+            // As in `start`: a paste its cancellation starts is not the one the expectation is for.
+            let expects = self.paste_expects.take();
             self.cancel();
+            self.paste_expects = expects;
         }
         self.lisp_autoload_before("command")?;
         self.commands_started = self.commands_started.wrapping_add(1);
@@ -99,9 +102,10 @@ impl Session {
             drawing: st.shown_drawing_id,
             points_in: None,
             mods_in: None,
+            used_undo: false,
         });
         self.pending_window = None;
-        self.point_mods.clear();
+        self.clear_point_modifiers();
         self.feed(None)?;
         Ok(())
     }
@@ -307,7 +311,8 @@ impl Session {
         let name = latin.as_deref().unwrap_or(name);
         let lower = name.trim_start_matches(['_', '.', '-']).to_ascii_lowercase();
         // A command-line form with an id of its own (-ATTEDIT) is not the command it prefixes.
-        let dashed = cmd::resolve_alias(&name.trim_start_matches(['_', '.']).to_ascii_lowercase());
+        let as_typed = name.trim_start_matches(['_', '.']).to_ascii_lowercase();
+        let dashed = cmd::resolve_alias(&as_typed);
         // The prefix is read from what was typed: the Greek word's alias or command drops it.
         if !transparent
             && !typed.trim_start_matches('_').starts_with(['.', '-'])
@@ -316,7 +321,8 @@ impl Session {
         {
             return self.start_lisp_command(&routine, f);
         }
-        let id = if find_command(&dashed).is_some() { dashed } else { cmd::resolve_alias(&lower) };
+        // Nor does one the user turned off (-LAYER) start that command.
+        let id = if find_command(&dashed).is_some() || cmd::file::built_in_alias_off(&as_typed) { dashed } else { cmd::resolve_alias(&lower) };
         let Some(spec) = find_command(&id) else {
             // A command defined in LISP: (defun c:NAME …).
             if !transparent && let Some(f) = self.lisp_command(&lower) {
@@ -438,6 +444,7 @@ impl Session {
                     drawing,
                     points_in: None,
                     mods_in: None,
+                    used_undo: false,
                 });
                 self.pending_window = None;
                 // Some commands complete immediately (e.g. ERASE with a pickfirst selection).
@@ -485,14 +492,15 @@ impl Session {
     /// AutoCAD: a survey point's level, a contour's elevation (OSNAPZ 1 uses the current elevation
     /// instead). A point picked through a layout viewport is on the sheet, at z = 0, also in a
     /// raised UCS. `None` for a plain pick, which names no Z ([`Self::point_z`]).
-    pub(crate) fn hit_z(&self, hit: &snap::SnapHit) -> Option<f64> {
-        if hit.viewport.is_some() { Some(0.0) } else { (hit.mode != 0).then(|| self.snap_z(hit)) }
+    pub(crate) fn hit_z(&self, hit: &snap::SnapHit) -> Option<PointHeight> {
+        if hit.viewport.is_some() { Some(PointHeight::default()) } else { (hit.mode != 0).then(|| self.snap_z(hit)) }
     }
 
     /// The Z an object snap gives a point: the Z of the object it snapped to at that point (of
     /// the object found there, [`cmd::inquiry::z_at`], when the snap doesn't say), or ELEVATION
-    /// above [`Self::plane_z`] with OSNAPZ on.
-    pub(crate) fn snap_z(&self, hit: &snap::SnapHit) -> f64 {
+    /// above [`Self::plane_z`] with OSNAPZ on. When the object holds no readable Z, the numeric
+    /// fallback is kept for other commands, and a relative point cannot use it to establish a height.
+    pub(crate) fn snap_z(&self, hit: &snap::SnapHit) -> PointHeight {
         let elevation = self.doc().map(|d| d.header.f64("ELEVATION", 0.0)).unwrap_or(0.0);
         let on_source = || {
             let d = self.doc().ok()?;
@@ -507,15 +515,30 @@ impl Session {
             };
             z.filter(|z| z.is_finite())
         };
-        let z = if self.settings.osnapz { self.plane_z() + elevation } else { on_source().unwrap_or_else(|| cmd::inquiry::z_at(self, hit.point)) };
-        if z.is_finite() { z } else { 0.0 }
+        let own = if self.settings.osnapz { Some(self.plane_z() + elevation) } else { on_source() };
+        // The object found at the point can be another one, or the reference that holds the source.
+        let found = own.or_else(|| cmd::inquiry::found_z(self, hit.point));
+        let z = found.unwrap_or(elevation);
+        // A mirrored or tilted reference does not say where its objects are: its own Z is that of
+        // its insertion point only.
+        let of_reference = |src: snap::SnapSource| {
+            src.leaf.is_none()
+                && hit.mode & snap::mode::INS == 0
+                && self.doc().ok().and_then(|d| d.entity(src.handle)).is_some_and(|e| matches!(e.kind, cadcraft_doc::EntityKind::Insert(_)))
+        };
+        let given = match hit.source {
+            _ if self.settings.osnapz => true,
+            Some(src) => own.is_some() && !of_reference(src),
+            None => found.is_some(),
+        };
+        let given = given && z.is_finite();
+        PointHeight { entered: EnteredZ { z: if z.is_finite() { z } else { 0.0 }, given }, snap_fallback: !given }
     }
 
     /// Make `p` LASTPOINT with the Z a typed `x,y` at a prompt has ([`Session::point_z`]): for a
     /// command that accepts a point without it being fed in (a default taken with Enter).
     pub fn set_last_point(&mut self, p: Vec2) {
-        self.last_point = p;
-        self.last_point_z = (p, self.point_z());
+        self.set_last_point_with_height(p, self.entered_height());
     }
 
     /// Run `f`, whose points a person did not give, and put LASTPOINT back as it was, its Z
@@ -527,10 +550,20 @@ impl Session {
         r
     }
 
-    /// LASTPOINT with its Z (z = 0 unless the last point was typed with one, or relative to one).
+    pub(crate) fn set_last_point_with_height(&mut self, p: Vec2, z: PointHeight) {
+        self.last_point = p;
+        self.last_point_z = (p, z);
+    }
+
+    /// LASTPOINT including the numeric Z of the last point, when available.
     pub fn last_point3(&self) -> Vec3 {
+        self.last_point.to3(self.last_height().entered.z)
+    }
+
+    /// LASTPOINT's Z, and whether that point named one.
+    pub(crate) fn last_height(&self) -> PointHeight {
         let (p, z) = self.last_point_z;
-        self.last_point.to3(if p == self.last_point { z } else { 0.0 })
+        if p == self.last_point { z } else { PointHeight::default() }
     }
 
     /// The Z of the point a command is being given ([`Input::Point`] carries only X and Y): the
@@ -538,7 +571,20 @@ impl Session {
     /// for a picked point. Commands that build 3D geometry (3DPOLY) read it with the point.
     /// A point given without a Z is at [`Self::plane_z`].
     pub fn point_z(&self) -> f64 {
-        self.point_z.unwrap_or_else(|| self.plane_z())
+        self.entered_height().entered.z
+    }
+
+    /// The height of the point being given, for LASTPOINT and the point modifiers: one given
+    /// without a Z is at [`Self::plane_z`] and names no height.
+    pub(crate) fn entered_height(&self) -> PointHeight {
+        self.point_z.unwrap_or_else(|| PointHeight { entered: EnteredZ { z: self.plane_z(), given: false }, snap_fallback: false })
+    }
+
+    /// [`Session::point_z`], or `None` for a point given without a height: picked in empty space,
+    /// typed as `x,y`, or snapped to an object that holds none. A typed or snapped height of 0 is
+    /// `Some(0.0)`.
+    pub(crate) fn point_height(&self) -> Option<f64> {
+        self.point_z.filter(|h| h.entered.given).map(|h| h.entered.z)
     }
 
     /// The Z of a point given without one: 0. While a LISP routine runs, and then until the
@@ -551,13 +597,17 @@ impl Session {
     /// The Z of the point being given as LISP sees it, measured from the current UCS's XY plane:
     /// a point given without a Z lies on that plane.
     pub(crate) fn lisp_point_z(&self, p: Vec2) -> f64 {
-        self.point_z.map_or(0.0, |z| self.input_ucs().to_ucs3(p.to3(z)).z)
+        self.point_z.map_or(0.0, |h| self.input_ucs().to_ucs3(p.to3(h.entered.z)).z)
     }
 
     /// Give an input to the running command. With no command running, `Enter` repeats the last
     /// command (as in AutoCAD) and points do nothing. A LISP routine waiting in a `get…`
     /// function takes the input instead; one paused in `command` carries on after it.
     pub fn input(&mut self, input: Input) -> Result<()> {
+        self.input_with_quoted_name(input, None)
+    }
+
+    pub(super) fn input_with_quoted_name(&mut self, input: Input, quoted_prefix_len: Option<usize>) -> Result<()> {
         let typed = self.point_typed.take();
         self.lisp_settle_answer();
         self.inputs = self.inputs.wrapping_add(1);
@@ -579,7 +629,7 @@ impl Session {
             self.modifier_input(input)
         } else {
             let point = matches!(input, Input::Point(_) | Input::Deferred(_));
-            let (r, fed) = self.input_to_command(input);
+            let (r, fed) = self.input_to_command(input, quoted_prefix_len);
             to.corner = point && !fed && r.is_ok();
             (r, fed.then_some(0))
         };
@@ -606,7 +656,7 @@ impl Session {
 
     /// Gives an input to the running command, and says whether the command got it (not when the selection handling
     /// kept it, or failed before it).
-    fn input_to_command(&mut self, input: Input) -> (Result<()>, bool) {
+    fn input_to_command(&mut self, input: Input, quoted_prefix_len: Option<usize>) -> (Result<()>, bool) {
         if self.running.is_none() {
             if input == Input::Enter
                 && let Some(routine) = self.repeat_routine().map(str::to_string)
@@ -639,7 +689,7 @@ impl Session {
             other => other,
         };
         // Generic selection handling during "Select objects:" prompts.
-        let input = match self.preprocess_selection(input) {
+        let input = match self.preprocess_selection(input, quoted_prefix_len.is_some()) {
             Ok(i) => i,
             Err(e) => return (Err(e), false),
         };
@@ -647,7 +697,9 @@ impl Session {
             Some(i) => {
                 // SIngle: the first selection that finds objects also ends the prompt.
                 let single = self.select_single && matches!(&i, Input::Pick(hs) if !hs.is_empty());
-                if let Err(e) = self.feed(Some(i)) {
+                // Selection modes may turn a quoted group name into a pick.
+                let quoted_prefix_len = quoted_prefix_len.filter(|_| matches!(i, Input::Text(_)));
+                if let Err(e) = self.feed_with_quoted_name(Some(i), quoted_prefix_len) {
                     return (Err(e), true);
                 }
                 if single {
@@ -665,7 +717,7 @@ impl Session {
         }
     }
 
-    fn preprocess_selection(&mut self, input: Input) -> Result<Option<Input>> {
+    fn preprocess_selection(&mut self, input: Input, quoted_name: bool) -> Result<Option<Input>> {
         // The command's own prompt: a typed selection mode only applies at its "Select objects".
         let Some(prompt) = self.running.as_ref().map(|r| r.machine.prompt(self)) else { return Ok(Some(input)) };
         if !prompt.accept.select {
@@ -677,9 +729,9 @@ impl Session {
         if self.select_mode.is_some() {
             return self.select_mode_input(input);
         }
-        // `_L`, `_ALL`, `_W`: the English name of a selection keyword, as scripts write it.
+        // `_L`, `_ALL`, `_W`: the English name of an unquoted selection keyword, as scripts write it.
         let input = match input {
-            Input::Text(t) => Input::Text(t.trim().strip_prefix('_').map(str::to_string).unwrap_or(t)),
+            Input::Text(t) if !quoted_name => Input::Text(t.trim().strip_prefix('_').map(str::to_string).unwrap_or(t)),
             other => other,
         };
         // A selection word typed with the Greek keyboard layout active (ΑΛΛ for ALL) is looked up as its
@@ -694,6 +746,9 @@ impl Session {
         };
         let is_block = block.is_some();
         let input = block.map_or(input, Input::Text);
+        if quoted_name {
+            return Ok(Some(input));
+        }
         let word = match &input {
             Input::Text(t) => Some(crate::keyboard::latin_keys(t.trim()).filter(|_| !is_block).unwrap_or_else(|| t.clone())),
             Input::Keyword(k) => Some(k.clone()),
@@ -838,7 +893,7 @@ impl Session {
 
     /// End the running command, whose points lie in another space ([`Self::points_left_behind`]).
     pub(crate) fn end_left_behind(&mut self) -> Result<()> {
-        self.point_mods.clear();
+        self.clear_point_modifiers();
         self.echo("The space changed since the last point was given; the command ended.");
         let nested = self.suspended.is_some();
         let r = self.feed(Some(Input::Cancel));
@@ -847,6 +902,10 @@ impl Session {
     }
 
     pub(crate) fn feed(&mut self, input: Option<Input>) -> Result<()> {
+        self.feed_with_quoted_name(input, None)
+    }
+
+    fn feed_with_quoted_name(&mut self, input: Option<Input>, quoted_prefix_len: Option<usize>) -> Result<()> {
         // A text being typed in place is kept: ending the command would lose it.
         if input.as_ref().is_some_and(|i| *i != Input::Cancel)
             && self.points_left_behind()
@@ -857,10 +916,17 @@ impl Session {
         }
         let point = matches!(input, Some(Input::Point(_) | Input::Deferred(_)));
         // An object selected before the command, or at its prompt (picked, or by a keyword such as
-        // All), lies in a space too.
-        let select = matches!(input, None | Some(Input::Pick(_) | Input::Text(_) | Input::Keyword(_)));
+        // All), lies in a space too. So do those that Enter ends the selection of.
+        let select = matches!(input, None | Some(Input::Pick(_) | Input::Text(_) | Input::Keyword(_) | Input::Enter));
         let base = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.base) } else { None };
         let Some(mut run) = self.running.take() else { return Ok(()) };
+        // Some commands (e.g. PEDIT) also accept the Undo keyword as plain text.
+        if let Some(Input::Keyword(k) | Input::Text(k)) = &input
+            && (k.trim().eq_ignore_ascii_case("u") || k.trim().eq_ignore_ascii_case("undo"))
+            && run.machine.prompt(self).keywords.iter().any(|k| k == "Undo")
+        {
+            run.used_undo = true;
+        }
         let step = match input {
             Some(Input::Cancel) => {
                 run.machine.cancelled(self);
@@ -875,11 +941,10 @@ impl Session {
                     // A non-finite point must not become the last point: `@` alone answers with it, so one would
                     // poison relative input for the session.
                     if p.is_finite() {
-                        self.last_point = *p;
+                        self.set_last_point_with_height(*p, self.entered_height());
                         if self.suspended.is_none() {
                             self.last_point_vec = typed.map(|(v, place)| (place, v));
                         }
-                        self.last_point_z = (*p, self.point_z());
                     }
                     if self.suspended.is_none()
                         && let Some(b) = base.filter(|b| b.is_finite() && p.is_finite() && b.dist(*p) > 1e-12)
@@ -889,7 +954,9 @@ impl Session {
                     // A temporary tracking point (TT) serves one point.
                     self.tracking.release_temporary();
                 }
+                let previous = std::mem::replace(&mut self.quoted_name_prefix_len, quoted_prefix_len);
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.machine.input(self, i)));
+                self.quoted_name_prefix_len = previous;
                 match r {
                     Ok(r) => r,
                     Err(_) => Err(EngineError::Internal(run.id.clone(), "panic".into())),
@@ -897,7 +964,7 @@ impl Session {
             }
             // A command starts with no modifiers pending.
             None => {
-                self.point_mods.clear();
+                self.clear_point_modifiers();
                 if self.suspended.is_none() {
                     self.tracking.release_temporary();
                 }
@@ -1040,7 +1107,7 @@ impl Session {
         if let Some(m) = cmd::blocks::refedit::after_command(self, &run.started, &run.id) {
             self.echo(m);
         }
-        self.after_command(Some(&run.started), None, true);
+        self.after_command(Some(&run.started), Some(run.doc_uid), true, &run.id);
         // The passes above can leave what the command did not: a dimension's cached measurement
         // with DIMLFAC applied can overflow. As in `execute`, the check runs on the drawing the
         // command leaves behind (a no-op when the first check already put the drawing back). Both
@@ -1051,6 +1118,25 @@ impl Session {
             && let Err(e) = self.refuse_non_finite_since(&run.started, &run.before, &run.selection_before, &run.id)
         {
             self.echo(e.to_string());
+        }
+        // Commands whose internal Undo mutates the drawing back in place (LINE, PLINE, LENGTHEN,
+        // TEXTEDIT, PEDIT, DIMCONTINUE/DIMBASELINE) leave a fresh Arc matching `run.before` apart
+        // from handle-seed fields (the shared `handle_floor` stays raised). Put `run.before` back
+        // so no phantom undo step is pushed, REDO survives and clean drawings stay clean.
+        if run.used_undo
+            && let Some(st) = self.docs.iter_mut().find(|d| d.uid == run.doc_uid)
+            && !Arc::ptr_eq(&run.before, &st.doc)
+            && same_except_seed(&st.doc, &run.before)
+        {
+            if !Arc::ptr_eq(&st.doc, &st.saved) {
+                // Only the allocation seeds differ, so existing INSERT record names still hold.
+                st.doc = run.before.clone();
+                st.follow_block_copies();
+            }
+            if host {
+                self.lisp_rebase();
+            }
+            return;
         }
         // A transparent command's changes belong to the command it ran inside, and a command a
         // LISP routine ran belongs to the routine's single undo step (the routine keeps it for U
@@ -1091,8 +1177,9 @@ impl Session {
     ///
     /// `before` is the drawing the command started from; `uid` (when known) is the document it
     /// started in, so associativity is not applied across a document switch; `ok` is false for a
-    /// failed or non-undoable programmatic command, which skips the constraint pass.
-    pub(super) fn after_command(&mut self, before: Option<&Arc<Drawing>>, uid: Option<u64>, ok: bool) {
+    /// failed or non-undoable programmatic command, which skips the constraint pass; `id` is the
+    /// command.
+    pub(super) fn after_command(&mut self, before: Option<&Arc<Drawing>>, uid: Option<u64>, ok: bool, id: &str) {
         let scale_xy = self.hatch_scale_xy.take();
         #[cfg(test)]
         crate::guard::tests::panic_if_armed();
@@ -1103,6 +1190,8 @@ impl Session {
         cmd::constraints::after_command(self, before, ok);
         assoc::after_command_with_scale(self, before, uid, scale_xy.as_ref());
         cmd::blocks::roomtag::after_command(self, before, uid);
+        // Last, so that what the passes above removed counts too.
+        cmd::blocks::purge::after_command(self, before, uid, id);
     }
 
     fn resume_suspended(&mut self) {
@@ -1119,6 +1208,7 @@ impl Session {
                     self.cal_answer = None;
                 }
                 pending.point_mods.clear();
+                pending.point_mod_fallbacks.clear();
                 pending.window = None;
                 if let Some(mode) = &mut pending.select_mode {
                     mode.pts.clear();
@@ -1126,6 +1216,7 @@ impl Session {
             }
             self.restore_last_point(&pending);
             self.point_mods = pending.point_mods;
+            self.point_mod_fallbacks = pending.point_mod_fallbacks;
             self.pending_window = pending.window;
             self.select_mode = pending.select_mode;
             self.select_single = pending.select_single;
@@ -1168,6 +1259,7 @@ impl Session {
             space: self.pick_space(),
             last_point: (has_points || !sets_last_point).then_some((self.last_point, self.last_point_z)),
             point_mods: std::mem::take(&mut self.point_mods),
+            point_mod_fallbacks: std::mem::take(&mut self.point_mod_fallbacks),
             window: self.pending_window.take(),
             select_mode: self.select_mode.take(),
             select_single: std::mem::take(&mut self.select_single),
@@ -1177,7 +1269,7 @@ impl Session {
     /// Cancel the running command (Esc). With no command, clears the selection. Inside a
     /// transparent command, cancels it and the command it interrupted.
     pub fn cancel(&mut self) {
-        self.point_mods.clear();
+        self.clear_point_modifiers();
         // Esc stops a LISP routine waiting for input, and the command it paused in.
         if self.lisp_waiting() {
             if self.running.is_some() {
@@ -1525,6 +1617,44 @@ impl Session {
         self.feed(Some(Input::Keyword("eXit".into())))?;
         Ok(self.running.is_none())
     }
+}
+
+/// Whether `a` and `b` are equal apart from handle allocation seeds (`handseed` and `passed_over`;
+/// `handle_floor` is already ignored by [`Drawing`]'s `PartialEq`).
+fn same_except_seed(a: &Drawing, b: &Drawing) -> bool {
+    #[cfg(test)]
+    REVERSAL_CHECKS.set(REVERSAL_CHECKS.get() + 1);
+    if a.model.len() != b.model.len()
+        || a.layouts.len() != b.layouts.len()
+        || a.blocks.len() != b.blocks.len()
+        || a.header != b.header
+        || a.model != b.model
+    {
+        return false;
+    }
+    if a.handseed == b.handseed && a.passed_over == b.passed_over {
+        return a == b;
+    }
+    let mut a = a.clone();
+    a.handseed = b.handseed;
+    a.passed_over = b.passed_over.clone();
+    a == *b
+}
+
+#[cfg(test)]
+thread_local! {
+    static REVERSAL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn ordinary_move_does_not_compare_the_drawing() {
+    let mut s = Session::new();
+    s.script("LINE 0,0 10,0\n\n").unwrap();
+    let checks = REVERSAL_CHECKS.get();
+    s.script("MOVE 5,0  D 0,1\n").unwrap();
+    let cadcraft_doc::EntityKind::Line(line) = &s.doc().unwrap().model.iter().next().unwrap().kind else { panic!() };
+    assert_eq!(line.a.y, 1.0);
+    assert_eq!(REVERSAL_CHECKS.get(), checks);
 }
 
 /// Whether LWDISPLAY is all that differs. It only changes what is shown, so no pass after a command

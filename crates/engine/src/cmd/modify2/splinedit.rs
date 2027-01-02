@@ -6,11 +6,14 @@
 //! parametrisation, end tangents and fit tolerance. Control-point edits change the curve
 //! directly and drop the fit data, as the curve no longer follows it.
 
+use cadcraft_doc::Drawing;
+
 use super::super::{point_value, points_param};
 use super::{
     Accept, Entity, EntityKind, Handle, Input, Interactive, LwPolyline, MAX_GEN, PolyVertex, Prompt, Result, SelOutcome, SelectPhase, Session, Space,
     Spline, Step, Value, Vec2, bad, bool_or, curves, f64_req, json, line, number, other, point_req, set_kind, str_param, targets,
 };
+use crate::cmd::own_undo::REFUSED;
 
 /// The spline after a JSON SPLINEDIT option (`option` plus that option's parameters).
 pub(super) fn run_splinedit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -30,7 +33,7 @@ pub(super) fn run_splinedit(s: &mut Session, p: &Value) -> Result<Value> {
         let removed = join(s, h, sp, &others)?;
         return Ok(json!({ "handle": h.hex(), "joined": removed.len() }));
     }
-    let k = edit(sp, &opt, p)?;
+    let k = edit(sp, &opt, p, super::spline_arcs::wanted(s))?;
     set_kind(s, h, k)?;
     Ok(json!({ "handle": h.hex() }))
 }
@@ -50,7 +53,8 @@ fn dir_param(p: &Value, key: &str) -> Result<Option<Vec2>> {
     }
 }
 
-fn edit(sp: &Spline, opt: &str, p: &Value) -> Result<EntityKind> {
+/// `arcs`: Convert to Polyline makes arcs (PLINECONVERTMODE 1).
+fn edit(sp: &Spline, opt: &str, p: &Value, arcs: bool) -> Result<EntityKind> {
     let spline = |s: Spline| Ok(EntityKind::Spline(s));
     match opt {
         "close" => spline(spline_close(sp)),
@@ -69,7 +73,7 @@ fn edit(sp: &Spline, opt: &str, p: &Value) -> Result<EntityKind> {
                 None | Some(Value::Null) => 10,
                 Some(v) => v.as_u64().filter(|n| *n <= 99).ok_or_else(|| bad("splinedit", "`precision` must be a whole number from 0 to 99"))?,
             };
-            Ok(EntityKind::LwPolyline(spline_to_poly(sp, precision as usize)))
+            Ok(EntityKind::LwPolyline(spline_to_poly(sp, precision as usize, arcs)))
         }
         "move" => {
             let (i, to) = (index(p)?, point_req("splinedit", p, "to")?);
@@ -117,26 +121,17 @@ fn spline_close(sp: &Spline) -> Spline {
     out
 }
 
-/// A spline without fit points and with knots of its own (not the evenly spaced ones
-/// `Spline::from_control` makes, as at the joins of a chain of Béziers), closed without moving
-/// any of its curve: when its ends meet it is the same spline, else a straight piece from its end
-/// back to its start follows it. Knots that are not clamped are clamped first, as only then do the
-/// first and last control points lie on the curve. `None` for any other spline, which is rebuilt
-/// from its control points, and where the pieces cannot be joined (weights, a degree too high to
-/// edit).
+/// A chain of Béziers without fit points ([`Spline::is_bezier_chain`], an imported SVG path),
+/// closed without moving any of its curves: when its ends meet it is the same spline, else a
+/// straight piece from its end back to its start follows it. `None` for any other spline, which
+/// is rebuilt from its control points, and where the pieces cannot be joined.
 fn close_keeping_knots(sp: &Spline) -> Option<Spline> {
-    if !has_own_knots(sp) {
+    if !sp.is_bezier_chain() {
         return None;
     }
     let open = sp.clamped()?;
     let (start, end) = (*open.control.first()?, *open.control.last()?);
     if start.near(end, 1e-9) { Some(open) } else { open.joined(&Spline::from_line(end, start, open.degree)) }
-}
-
-/// A valid spline without weights whose knots are not the evenly spaced ones
-/// `Spline::from_control` makes for its control points (as at the joins of a chain of Béziers).
-fn has_own_knots(sp: &Spline) -> bool {
-    sp.is_valid() && sp.weights.is_empty() && sp.knots != Spline::from_control(sp.control.clone(), sp.degree).knots
 }
 
 fn spline_open(sp: &Spline) -> Spline {
@@ -146,7 +141,7 @@ fn spline_open(sp: &Spline) -> Spline {
     // Remove the last span of a closed chain, leaving the curve before it as it was.
     if sp.fit.len() < 2
         && !sp.wraps()
-        && has_own_knots(sp)
+        && sp.is_bezier_chain()
         && let Some(clamped) = sp.clamped()
     {
         let (lo, hi) = clamped.domain();
@@ -171,9 +166,12 @@ fn spline_open(sp: &Spline) -> Spline {
     if sp.fit.len() >= 2 { sp.refit(&trim(&sp.fit), false) } else { Spline::from_control(trim(&sp.control), sp.degree) }
 }
 
-pub(super) fn spline_to_poly(sp: &Spline, precision: usize) -> LwPolyline {
+pub(super) fn spline_to_poly(sp: &Spline, precision: usize, arcs: bool) -> LwPolyline {
     let (lo, hi) = sp.domain();
     let n = (precision.clamp(1, 99) * sp.control.len().max(2)).min(MAX_GEN);
+    if arcs && let Some(pl) = super::spline_arcs::arcs(sp, n) {
+        return pl;
+    }
     let mut vs = (0..=n).map(|i| PolyVertex::new(sp.eval(lo + (hi - lo) * i as f64 / n as f64))).collect::<Vec<_>>();
     if sp.closed && vs.len() > 2 {
         vs.pop();
@@ -404,6 +402,12 @@ fn join(s: &mut Session, h: Handle, sp: &Spline, others: &[Handle]) -> Result<Ve
     Ok(before.into_iter().filter(|(_, e)| d.entity(e.handle).is_none()).collect())
 }
 
+/// Whether every joined object can come back: none is in the drawing again, and their spaces and
+/// layers are still there.
+fn can_all_return(d: &Drawing, ents: &[(Space, Entity)]) -> bool {
+    ents.iter().all(|(space, e)| d.entity(e.handle).is_none() && d.space(space).is_some() && d.layer(&e.common.layer).is_some())
+}
+
 /// How far inside an end of the range, as a part of the range, Add puts the knot for a pick at
 /// that end: far enough to be another number than the end, near enough to be the end to the eye.
 const END_INSET: f64 = 1e-13;
@@ -491,6 +495,10 @@ pub(super) struct SplineditM {
     join: SelectPhase,
     /// Objects erased by Join, with the history length after it (restored by Undo).
     joined: Vec<(usize, Vec<(Space, Entity)>)>,
+    /// The spline as the last input left it: a different one now was edited outside the command.
+    left: Option<std::sync::Arc<Entity>>,
+    /// Steps were given up because of an outside edit.
+    outdated: bool,
 }
 
 fn nearest(pts: &[Vec2], p: Vec2) -> Option<usize> {
@@ -515,6 +523,54 @@ impl SplineditM {
             let u = sp.distinct_controls();
             sp.control.into_iter().take(u).collect()
         }
+    }
+
+    /// Keep what this input leaves. A spline that is gone keeps its last state: brought back as it
+    /// was, its steps still fit.
+    fn leave(&mut self, s: &Session) {
+        if let Some(e) = self.h.and_then(|h| s.try_doc()?.entity(h)) {
+            self.left = Some(e.clone());
+        }
+    }
+
+    /// After an edit of the spline from outside, the steps made before it no longer fit: Undo
+    /// would write them over that edit.
+    fn drop_outdated(&mut self, s: &Session) {
+        let (Some(left), Some(now)) = (&self.left, self.h.and_then(|h| s.try_doc()?.entity(h))) else { return };
+        if left.kind == now.kind {
+            return;
+        }
+        self.outdated |= !self.history.is_empty();
+        self.history.clear();
+        self.joined.clear();
+    }
+
+    /// Take back the last step. A refused Undo changes nothing and keeps the steps.
+    fn undo(&mut self, s: &mut Session, h: Handle) -> Result<()> {
+        let at = self.history.len();
+        if at == 0 && self.outdated {
+            return Err(other(REFUSED));
+        }
+        if let Some((_, ents)) = self.joined.last().filter(|j| j.0 == at)
+            && !can_all_return(s.doc()?, ents)
+        {
+            return Err(other("An object that was joined cannot come back, so the Join is kept."));
+        }
+        let Some(k) = self.history.last().cloned() else {
+            s.echo("All edits have been undone.");
+            return Ok(());
+        };
+        set_kind(s, h, k)?;
+        self.history.pop();
+        if let Some((_, ents)) = self.joined.pop_if(|j| j.0 == at) {
+            let d = s.doc_mut()?;
+            for (space, e) in ents {
+                if let Some(st) = d.space_mut(&space) {
+                    st.push(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply(&mut self, s: &mut Session, p: Value) -> Result<()> {
@@ -568,23 +624,7 @@ impl SplineditM {
                 self.join = SelectPhase::default();
                 self.sub = Sub::Join;
             }
-            (_, "undo" | "u") => {
-                if let Some((at, ents)) = self.joined.last()
-                    && *at == self.history.len()
-                {
-                    let d = s.doc_mut()?;
-                    for (space, e) in ents {
-                        if let Some(st) = d.space_mut(space) {
-                            st.push(e.clone());
-                        }
-                    }
-                    self.joined.pop();
-                }
-                match self.history.pop() {
-                    Some(k) => set_kind(s, h, k)?,
-                    None => s.echo("All edits have been undone."),
-                }
-            }
+            (_, "undo" | "u") => self.undo(s, h)?,
             (_, "") => {}
             _ => return Err(other("Invalid option keyword.")),
         }
@@ -701,6 +741,12 @@ impl Interactive for SplineditM {
             }
             Sub::SelectPoint => Prompt::new(if self.back == Sub::FitMove { "Specify fit point" } else { "Specify control point" }, Accept::POINT),
         }
+    }
+    fn before_input(&mut self, s: &Session) {
+        self.drop_outdated(s);
+    }
+    fn after_input(&mut self, s: &Session) {
+        self.leave(s);
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         let Some(h) = self.h else {

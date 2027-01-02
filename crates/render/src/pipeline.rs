@@ -24,6 +24,10 @@ pub struct Options {
     /// sees it: a dashed line is hit across its gaps, and a small pattern on a long line makes
     /// millions of dashes.
     pub linetypes: bool,
+    /// Keep the true shape of circles, arcs, ellipses, splines and polyline arcs beside their
+    /// points ([`DisplayList::curve`]), for output with curves of its own (SVG). Off by default.
+    /// An incremental update of a list ([`crate::rebuild_changed`]) carries none over.
+    pub curves: bool,
     /// Highlighted (selected) handles are not special here; the canvas overlays them.
     pub fill: bool,
     pub lineweights: bool,
@@ -87,6 +91,7 @@ impl Default for Options {
             min_dash: 0.0,
             text: true,
             linetypes: true,
+            curves: false,
             fill: true,
             lineweights: false,
             view_height: 0.0,
@@ -135,6 +140,7 @@ pub(crate) fn top_ctx<'a>(d: &'a Drawing, xf: Mat3, top: Handle, frozen: &'a [St
         block_transparency: 0,
         block: None,
         dim_block: false,
+        views_of: None,
         proxy: false,
     }
 }
@@ -232,7 +238,7 @@ pub(crate) fn build_space_within(
             let window = view.expand(view.width().max(view.height()) * PLOT_MARGIN);
             Cull::with(d, window, &Mat3::IDENTITY, d.linetypes.iter().any(crate::decorated))
         });
-        let mut viewports = 0usize;
+        let (mut viewports, mut clip_checks) = (0usize, 0usize);
         for (i, e) in store.iter().enumerate() {
             if !shown_at(i) {
                 continue;
@@ -244,11 +250,19 @@ pub(crate) fn build_space_within(
                     if plotting {
                         take_viewport_layers(&mut b.list);
                     }
-                } else if viewport_shown(d, e, vp) {
+                } else if !b.list.left_out && viewport_shown(d, e, vp) {
                     // Past the limit neither its model space nor its border is drawn. A clipped
                     // viewport has no border of its own: the clip boundary draws itself.
                     let border = top_ctx(d, Mat3::IDENTITY, e.handle, &[], &[]);
-                    let lost = (vp.on && views_model(vp)) || (viewport_clip(d, e.handle, vp).is_none() && would_draw(&border, e, &b));
+                    // Checking that builds the clip, so only the first MAX_VIEWPORTS clips are
+                    // checked (hostile files); a border after them counts as left out.
+                    let mut clipped = || {
+                        vp.clip.is_some() && clip_checks < MAX_VIEWPORTS && {
+                            clip_checks += 1;
+                            viewport_clip(d, e.handle, vp).is_some()
+                        }
+                    };
+                    let lost = (vp.on && views_model(vp)) || (would_draw(&border, e, &b) && !clipped());
                     b.list.truncated |= lost;
                     b.list.left_out |= lost;
                 }
@@ -288,6 +302,8 @@ fn twist_view(list: &mut DisplayList, opts: &Options) {
         return;
     }
     let c = opts.view_center;
+    // The kept curves are not turned: the turned points say the shape.
+    list.curves.clear();
     // An infinite line keeps two entries: its base point and its unit direction. The direction
     // turns as a vector, and neither entry is in the bounds (the builder never adds them).
     let mut role = vec![VertRole::Point; list.verts.len()];
@@ -418,6 +434,8 @@ pub(crate) fn bounds_context(d: &Drawing) -> u64 {
     // of entities that did not change themselves: hash every style's content, not their count.
     d.dim_styles.len().hash(&mut h);
     d.text_styles.len().hash(&mut h);
+    // And with the letters of the fonts the styles find now.
+    cadcraft_fonts::ttf::revision().hash(&mut h);
     {
         use std::fmt::Write;
         let mut w = HashWrite(&mut h);

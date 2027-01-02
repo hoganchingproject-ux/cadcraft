@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(
                 "{handle, option: close|open|join|reverse|refit|purge|polyline|move|fitmove|fitadd|fitdelete|kink|tangents|tolerance|vertexadd|vertexmove|vertexdelete|weight|elevate, \
                  handles2? (join), fit?, index?, to?, before?: bool (fitadd), at? (kink, vertexadd), start?, end? (tangent directions; null = default), tolerance?, weight?, \
-                 order? (elevate), precision?: 0..99 (polyline, default 10)}",
+                 order? (elevate), precision?: 0..99 (polyline, default 10; arcs with PLINECONVERTMODE 1)}",
             )
             .interactive(|_| Ok(Box::new(SplineditM::default()))),
         CommandSpec::new("lengthen", "Lengthen", run_lengthen)
@@ -51,7 +51,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("align", "Align", run_align)
             .menu(&["Modify", "3D Operations", "Align"])
             .alias(&["al"])
-            .params("{handles?, s1, d1, s2?, d2?, scale?: bool}")
+            .params(concat!(
+                "{handles?, s1, d1, s2?, d2?, scale?: bool} (points [x, y] or [x, y, z]; height placement requires Z for s1 and d1; ",
+                "with scale, the factor comes from XY if any point lacks Z) → {handles, skipped, height_kept: objects whose height ALIGN could not change}"
+            ))
             .interactive(|_| Ok(Box::new(AlignM::default()))),
         CommandSpec::new("blend", "Blend", run_blend)
             .menu(&["Modify", "Blend"])
@@ -194,6 +197,7 @@ mod pedit_vertex;
 // SPLINEDIT
 // =====================================================================================
 
+mod spline_arcs;
 mod splinedit;
 use splinedit::{SplineditM, run_splinedit};
 
