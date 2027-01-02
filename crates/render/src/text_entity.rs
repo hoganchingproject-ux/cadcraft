@@ -58,12 +58,14 @@ impl Letters {
     /// How far along the line, and how far past that, the letters of `value` draw at most, at height 1 and
     /// width factor 1. Underlines and overlines are no further from the line than one height and a half.
     fn reach(&mut self, value: &str) -> (f64, f64) {
-        let mut buffer = [0; 4];
         cadcraft_fonts::decode_controls(value).into_iter().fold((0.0, 1.5), |(along, past), (c, _, _)| {
             let (advance, ink) = *self.sizes.entry(c).or_insert_with(|| {
-                let sh = cadcraft_fonts::shape_line(&self.font, c.encode_utf8(&mut buffer), 1.0, 1.0, 0.0);
+                let shape = |s: &str| cadcraft_fonts::shape_line(&self.font, s, 1.0, 1.0, 0.0);
+                let sh = shape(c.encode_utf8(&mut [0; 4]));
+                // The width of a line leaves out the gap after its last letter, so another letter follows.
+                let advance = shape(&format!("{c}I")).width - shape("I").width;
                 let ink = ink_box(&sh).corners().into_iter().filter(|p| p.is_finite()).map(|p| p.len()).fold(0.0, f64::max);
-                (sh.width.abs(), ink)
+                (advance.abs().max(sh.width.abs()), ink)
             });
             (along + advance, f64::max(past, ink))
         })
