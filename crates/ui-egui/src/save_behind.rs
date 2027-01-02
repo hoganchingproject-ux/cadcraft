@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
+use cadcraft_engine::Origin;
 use cadcraft_engine::cmd::file::Finished;
 use cadcraft_engine::file_access::{self, AutomationRoots};
 use egui::Context;
 use serde_json::{Value, json};
 
-use crate::CadApp;
+use crate::{CadApp, NotDone};
 
 /// What goes on once the save under way is over.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,10 +27,21 @@ struct Again {
     uid: u64,
     /// The folders whoever asked is held to: an agent's save stays within them when it runs later.
     roots: Option<Arc<AutomationRoots>>,
+    /// Who asked: a program's save does not replace a file another window has open.
+    origin: Origin,
+}
+
+impl Again {
+    /// Whether `other`, of the same drawing, is not needed after this save: it may do nothing that
+    /// this one may not.
+    fn covers(&self, other: &Again) -> bool {
+        let same_roots = || matches!((&self.roots, &other.roots), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+        (self.origin == Origin::Person || other.origin == Origin::Program) && (self.roots.is_none() || same_roots())
+    }
 }
 
 /// What waits for the save under way.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct After {
     /// Drawings to be saved once more: they were edited after the file being written was started.
     /// Each is saved when it is the active one, as its save can have something to ask.
@@ -41,6 +53,8 @@ pub(crate) struct After {
     asked: u64,
     /// Why the last one asked for failed at once.
     refused: Option<String>,
+    /// What to do if the save under way fails, with the drawing and the file it is of.
+    not_saved: Option<(u64, String, NotDone)>,
 }
 
 /// Whether `name`, as typed or as a menu has it, is QSAVE.
@@ -70,6 +84,12 @@ impl CadApp {
         self.start_user_save(id, params).inspect_err(|e| self.session.echo(e.clone()))
     }
 
+    /// Do `not_done` if the save under way, if there is one, fails.
+    pub(crate) fn if_not_saved(&mut self, not_done: Option<NotDone>) {
+        let under_way = self.session.saving().map(|(uid, path)| (uid, path.to_string()));
+        self.after_save.not_saved = under_way.zip(not_done).map(|((uid, path), f)| (uid, path, f));
+    }
+
     fn say_saving(&mut self) {
         if let Some(name) = self.session.saving().map(|(_, path)| file_name(path)) {
             self.set_status(crate::tf!("Saving {name}...", name = name));
@@ -87,14 +107,11 @@ impl CadApp {
         if !self.session.saving_has_all()
             && let Ok(uid) = self.session.state().map(|st| st.uid)
         {
-            let (roots, saves) = (file_access::current(), &mut self.after_save.saves);
-            if roots.is_none() {
-                // The user's own save does what an agent's would.
-                saves.retain(|a| a.uid != uid);
-            }
-            let same = |a: &Again| a.roots.as_ref().is_none_or(|r| roots.as_ref().is_some_and(|new| Arc::ptr_eq(r, new)));
-            if !saves.iter().any(|a| a.uid == uid && same(a)) {
-                saves.push(Again { uid, roots });
+            let new = Again { uid, roots: file_access::current(), origin: self.session.save_origin };
+            let saves = &mut self.after_save.saves;
+            if !saves.iter().any(|a| a.uid == uid && a.covers(&new)) {
+                saves.retain(|a| a.uid != uid || !new.covers(a));
+                saves.push(new);
             }
         }
         self.say_saving();
@@ -149,6 +166,11 @@ impl CadApp {
             Ok(_) => crate::tf!("Saved {name}", name = file_name(&f.path)),
             Err(e) => e.to_string(),
         });
+        if let Some((_, _, not_saved)) = self.after_save.not_saved.take_if(|(uid, path, _)| *uid == f.uid && *path == f.path)
+            && f.result.is_err()
+        {
+            not_saved(self);
+        }
         if f.result.is_err() && self.session.docs.iter().any(|d| d.uid == f.uid && d.path.as_deref() != Some(f.path.as_str())) {
             self.after_save.saves.retain(|a| a.uid != f.uid);
         }
@@ -202,10 +224,11 @@ impl CadApp {
         self.after_save.saves.retain(|a| open.contains(&a.uid));
         let uid = self.session.state().ok()?.uid;
         let at = self.after_save.saves.iter().position(|a| a.uid == uid)?;
-        let Again { roots, .. } = self.after_save.saves.remove(at);
-        let r = file_access::confine(roots.as_ref(), || {
-            if self.session.state().is_ok_and(|st| st.path.is_some()) { self.save_checked() } else { self.run("qsave", Value::Null) }
-        });
+        let Again { roots, origin, .. } = self.after_save.saves.remove(at);
+        let save = |app: &mut Self| {
+            if app.session.state().is_ok_and(|st| st.path.is_some()) { app.save_checked() } else { app.run("qsave", Value::Null) }
+        };
+        let r = self.with_save_origin(origin, |app| file_access::confine(roots.as_ref(), || save(app)));
         // The status bar says what the save before it came to.
         Some(r.inspect_err(|e| self.set_status(e.clone())))
     }
