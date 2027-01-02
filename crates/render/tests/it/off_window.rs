@@ -19,9 +19,9 @@ fn reference(block: &str) -> EntityKind {
     EntityKind::Insert(Insert { block: block.into(), ..Insert::default() })
 }
 
-/// A leader far shorter than its arrowhead ([`large_arrows`]).
-fn short_leader() -> EntityKind {
-    EntityKind::Leader(from_value::<Leader>(json!({ "vertices": [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)] })).unwrap())
+/// A leader with just the room for its arrowhead ([`large_arrows`]), which is far wider than its box.
+fn flat_leader() -> EntityKind {
+    EntityKind::Leader(from_value::<Leader>(json!({ "vertices": [Vec3::ZERO, Vec3::new(210.0, 0.0, 0.0)] })).unwrap())
 }
 
 fn mtext(contents: &str) -> EntityKind {
@@ -39,7 +39,7 @@ fn dimension(block: Option<&str>) -> EntityKind {
 }
 
 fn large_arrows(d: &mut Drawing) {
-    d.dim_styles.iter_mut().for_each(|s| (s.arrow_size, s.scale) = (100.0, 1.0));
+    d.dim_styles.iter_mut().for_each(|s| (s.arrow_size, s.scale, s.leader_arrow_block) = (100.0, 1.0, "_Open90".into()));
 }
 
 /// Adds block `name` of `parts` and `far` lines a long way below them.
@@ -90,7 +90,7 @@ fn stays(what: &str, d: &Drawing, common: &Common, kind: &EntityKind) {
 fn a_leaders_arrowhead_and_a_wide_polylines_corner_stay() {
     let mut d = Drawing::new_metric();
     large_arrows(&mut d);
-    stays("leader", &d, &Common::default(), &short_leader());
+    stays("leader", &d, &Common::default(), &flat_leader());
     let corners = [(-1.0, 1.0), (0.0, 0.0), (-1.0, -1.0)].map(|(x, y)| json!({ "p": Vec2::new(x, y), "bulge": 0.0 }));
     let wide = from_value::<LwPolyline>(json!({ "vertices": corners, "closed": false, "const_width": 2.0, "elevation": 0.0 })).unwrap();
     stays("wide polyline", &d, &Common::default(), &EntityKind::LwPolyline(wide));
@@ -112,7 +112,7 @@ fn what_a_dimension_draws_past_its_box_stays() {
     let mut d = Drawing::new_metric();
     let mut leaders = d.clone();
     large_arrows(&mut leaders);
-    block(&mut leaders, "*D1", vec![(Common::default(), short_leader())], 0);
+    block(&mut leaders, "*D1", vec![(Common::default(), flat_leader())], 0);
     stays("dimension with a block", &leaders, &Common::default(), &dimension(Some("*D1")));
     // The space after a paragraph (`\pse`) is not in the box of a text.
     block(&mut d, "*D2", vec![(Common::default(), mtext("\\pse8;1234\\P1234\\P1234\\P1234"))], 0);
@@ -341,7 +341,8 @@ impl Random {
     }
 
     fn words(&mut self) -> String {
-        let n = self.below(4);
+        // Now and then a long line: what is wrong by a little for each letter shows at its end.
+        let n = if self.chance(5) { 60 } else { self.below(4) };
         (0..=n)
             .map(|_| self.pick(&["W", "I", "mmm", "1234", "gjpq", "%%uWord%%u", "%%oO%%o", "\u{6df7}\u{51dd}\u{571f}", "Level +3.50", "@\\", " "]))
             .collect()
@@ -451,6 +452,37 @@ fn letters_that_draw_far_from_their_place_stay() {
         assert!(at.x > 9.0, "{at:?}");
         assert_ne!(prims(&d, Some(Bounds2::new(*at, *at).expand(0.1))), 0, "{kind:?}");
     }
+}
+
+/// The end of a long line is where its letters with the gaps between them take it.
+#[test]
+fn the_end_of_a_long_line_stays() {
+    let mut d = Drawing::new_metric();
+    d.text_styles.push(TextStyle { name: "Far".into(), font: far_font().into(), ..TextStyle::default() });
+    for (letters, style) in [("I", "Standard"), ("beam 300x600 ", "Standard"), ("%%uA1%%u ", "Far"), ("%", "Standard"), (" .", "Standard")] {
+        for n in [2, 20, 200] {
+            let text = json!({ "insert": Vec3::ZERO, "height": 1.0, "value": letters.repeat(n), "style": style });
+            let d = model(&d, &Common::default(), &EntityKind::Text(from_value(text).unwrap()));
+            let all = build(&d, &Space::Model, &Options::default());
+            let at = all.verts.iter().chain(&all.tris).max_by(|p, q| p.x.total_cmp(&q.x)).unwrap();
+            assert_ne!(prims(&d, Some(Bounds2::new(*at, *at).expand(0.01))), 0, "{n} times {letters:?}: {at:?}");
+        }
+    }
+}
+
+/// A font that comes while a drawing is open: its text is measured again.
+#[test]
+fn text_is_measured_again_when_its_font_comes() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    const NAME: &str = "cadcraft-render-late.ttf";
+    let mut d = Drawing::new_metric();
+    d.text_styles.push(TextStyle { name: "Late".into(), font: NAME.into(), ..TextStyle::default() });
+    let text = json!({ "insert": Vec3::ZERO, "height": 1.0, "value": "1", "style": "Late" });
+    let d = model(&d, &Common::default(), &EntityKind::Text(from_value(text).unwrap()));
+    let there = Some(Bounds2::new(Vec2::new(10.0, 0.0), Vec2::new(10.5, 1.0)));
+    assert_eq!(prims(&d, there), 0);
+    square_font(NAME, 7000, &ONCE);
+    assert_ne!(prims(&d, there), 0);
 }
 
 /// Text placed by the user moves clear of the lines of a straight dimension, as far as its letters reach
