@@ -4,14 +4,18 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cadcraft_engine::Session;
 use cadcraft_engine::cmd::file::{BEHIND_FROM, IoHooks, set_io, set_write_as};
 use cadcraft_engine::doc::{Block, Common, Drawing, EntityKind, Point, Space};
+use cadcraft_engine::drawlock::{Locks, holder, lock_path};
 use cadcraft_engine::file_access::{AutomationRoots, confine};
 use cadcraft_engine::geom::Vec3;
+use cadcraft_engine::{Origin, Session};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 
 use cadcraft_ui_egui::closing::Choice;
+use cadcraft_ui_egui::saveas::FileType;
 use cadcraft_ui_egui::{CadApp, Services, control, menus};
 
 const ORIGINAL: &[u8] = b"original";
@@ -108,6 +112,22 @@ impl Case {
             self.frame();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Save pressed by a program, as by a key sent over the control channel.
+    fn save_by_program(&mut self) {
+        self.app.session.save_origin = Origin::Program;
+        self.save();
+        self.app.session.save_origin = Origin::Person;
+    }
+
+    /// Another window opens the drawing.
+    fn lock(&self) {
+        std::fs::write(lock_path(&self.path), br#"{"user":"test","host":"other","instance":"second","opened":1}"#).unwrap();
+    }
+
+    fn log(&self) -> String {
+        self.app.session.log.join("\n")
     }
 
     fn status(&self) -> String {
@@ -758,4 +778,120 @@ fn a_first_save_is_in_the_history_and_enter_repeats_it() {
     c.draw();
     c.app.cmdline("");
     c.until("saved again", |a| !a.session.docs[1].is_dirty());
+}
+
+/// Another window opens the drawing while it is being written. A program's save leaves the file to it,
+/// unless it was told to overwrite; a person's replaces it and says who has it open.
+#[test]
+fn a_lock_that_comes_while_the_file_is_written_stops_a_programs_save() {
+    for (origin, overwrite, written) in [(Origin::Program, false, false), (Origin::Program, true, true), (Origin::Person, false, true)] {
+        let what = format!("{origin:?}, overwrite: {overwrite}");
+        let mut c = Case::new("lock", LARGE, &["HOLD"]);
+        c.app.session.save_origin = origin;
+        c.app.session.save_behind("qsave", &json!({ "overwrite": overwrite })).unwrap();
+        c.app.session.save_origin = Origin::Person;
+        assert!(c.app.session.saving().is_some(), "{what}");
+        c.lock();
+        c.go();
+        c.until("over", |a| a.session.saving().is_none());
+        c.frame();
+        assert_eq!(c.on_disk() != "original", written, "{what}");
+        assert_eq!(c.dirty(), !written, "{what}");
+        assert!(c.log().contains("test on other"), "{what}: {}", c.log());
+        assert_eq!(c.status().contains("Nothing was saved"), !written, "{what}: {}", c.status());
+    }
+}
+
+/// A save that waits for the one under way keeps who asked for it until it runs.
+#[test]
+fn a_save_that_waits_is_still_a_programs_when_it_runs() {
+    // Who saves while the first file is written, and whether the later edit gets past the lock.
+    let (program, person) = (Origin::Program, Origin::Person);
+    for (asked, written) in [(&[program][..], false), (&[person], true), (&[program, person], true), (&[person, program], true)] {
+        let mut c = Case::new("waits", LARGE, &["HOLD"]);
+        c.save();
+        c.draw();
+        for origin in asked {
+            if *origin == Origin::Program { c.save_by_program() } else { c.save() }
+        }
+        c.go();
+        // The first file is there before another window opens the drawing.
+        let start = Instant::now();
+        while c.on_disk() == "original" {
+            assert!(start.elapsed() < Duration::from_secs(60), "{asked:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.lock();
+        c.until("over", |a| a.session.saving().is_none());
+        c.frame();
+        c.until("the second too", |a| a.session.saving().is_none());
+        c.frame();
+        let n = if written { LARGE + 1 } else { LARGE };
+        assert_eq!(c.on_disk(), format!("objects {n}"), "{asked:?}");
+        assert_eq!(c.dirty(), !written, "{asked:?}");
+        assert_eq!(c.status().contains("test on other"), !written, "{asked:?}: {}", c.status());
+        assert_eq!(c.app.session.save_origin, Origin::Person);
+    }
+}
+
+/// The lock of this window goes along to the file a save on a worker thread wrote.
+#[test]
+fn the_lock_follows_a_save_as_written_meanwhile() {
+    let mut c = Case::new("follows", LARGE, &[]);
+    let to = c.path.with_file_name("Copy.dxf");
+    let mut locks = Locks::with_heartbeat(Duration::ZERO);
+    locks.sync(&c.app.session, "first");
+    assert_eq!(holder(&c.path).unwrap().instance, "first");
+    c.app.session.save_behind("saveas", &json!({ "path": to.to_string_lossy() })).unwrap();
+    assert!(c.app.session.saving().is_some());
+    c.until("saved", |a| a.session.saving().is_none());
+    locks.sync(&c.app.session, "first");
+    assert!(holder(&c.path).is_none());
+    assert_eq!(holder(&to).unwrap().instance, "first");
+}
+
+/// The Save As window makes room for the file being written, and is back with its choices if that
+/// fails: with a file dialog that answers at once and with one that answers later.
+#[test]
+fn the_save_as_window_is_back_when_the_file_could_not_be_written() {
+    for (later, fails) in [(false, true), (true, true), (false, false), (true, false)] {
+        let what = format!("answers later: {later}, fails: {fails}");
+        let mut c = Case::new("window", LARGE, if fails { &["HOLD", "FAIL"] } else { &["HOLD"] });
+        let to = c.path.with_file_name("Copy.dxf").to_string_lossy().into_owned();
+        let picked = to.clone();
+        c.app.services.pick_save = Some(Box::new(move |_| Some(picked.clone())));
+        if later {
+            let picked = to.clone();
+            c.app.services.start_pick = Some(Box::new(move |_, done| done(Some(picked.clone()))));
+        }
+        let app = std::mem::replace(&mut c.app, CadApp::new(Session::empty(), Services::default()));
+        let mut h = Harness::builder()
+            .with_context_setup(cadcraft_ui_egui::framework::install_headless)
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut CadApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.state_mut().start("ui.saveas");
+        let st = h.state_mut().saveas.as_mut().unwrap();
+        (st.file_type, st.binary) = (FileType::Dxf, true);
+        let chosen = st.clone();
+        h.run_steps(3);
+        h.get_by_label("Save...").click();
+        h.run_steps(3);
+        assert!(h.state().session.saving().is_some() && h.state().ui.dialog.is_none(), "{what}");
+        std::fs::write(format!("{to}.go"), "").unwrap();
+        let start = Instant::now();
+        while h.state().session.saving().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            h.run_steps(1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().ui.dialog.as_deref(), fails.then_some("saveas"), "{what}");
+        assert_eq!(h.state().saveas, fails.then_some(chosen), "{what}");
+    }
 }
