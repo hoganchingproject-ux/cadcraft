@@ -31,8 +31,8 @@ use crate::{Result, Session};
 pub const BEHIND_FROM: usize = 5_000;
 
 /// Commands that read or write drawing files, or drop a drawing: they wait for the save under way,
-/// so each finds what it would have found when saving was one step; at their prompts too. (INSERT, MINSERT, NEW, REFCLOSE
-/// and the prompts of LAYOUT wait only once they come to a file: most insert a block the drawing
+/// so each finds what it would have found when saving was one step; at their prompts too. (INSERT,
+/// MINSERT, NEW, REFCLOSE and the prompts of LAYOUT wait only once they come to a file: most insert a block the drawing
 /// has, start a blank drawing, or need no file.)
 const WAITS: [&str; 21] = [
     "qsave",
@@ -205,12 +205,23 @@ pub(super) fn start(s: &mut Session, cmd: &'static str, path: &str, opts: &SaveA
     if !s.behind.allowed || !super::is_drawing_file(path) || !is_large(st.drawing()) || !version_stays {
         return Ok(None);
     }
-    super::prepare(s, cmd, path, overwrite)?;
+    let lock = super::prepare(s, cmd, path, overwrite)?;
     let (uid, from) = (s.state()?.uid, s.state()?.drawing().clone());
     let version = opts.version.unwrap_or_else(|| super::drawing_version(s, path));
     // The file is compared again once the new one is ready to replace it.
     let expected = if overwrite { None } else { super::own_stamp(s, path) };
-    let job = Job { cmd, path: path.to_string(), opts: *opts, from: from.clone(), write: super::drawing_to_save(s)?, version, expected };
+    let job = Job {
+        cmd,
+        path: path.to_string(),
+        opts: *opts,
+        from: from.clone(),
+        write: super::drawing_to_save(s)?,
+        version,
+        expected,
+        lock,
+        instance: s.lock_instance.clone(),
+        refuse_locked: !overwrite && !super::interactive_save(s),
+    };
     let folder = super::new_folder(path);
     let roots = crate::file_access::current();
     let worker = std::thread::Builder::new().name("cadcraft-save".into()).spawn(move || crate::file_access::confine(roots.as_ref(), || job.write()));
@@ -239,12 +250,18 @@ struct Job {
     version: Version,
     /// What the drawing's own file still has to hold when it is replaced.
     expected: Option<DiskStamp>,
+    /// The note that another window had the file open when the save started.
+    lock: Option<String>,
+    /// Whose lock is this window's own ([`Session::lock_instance`]).
+    instance: Option<String>,
+    /// An automated save does not replace a file another window has open.
+    refuse_locked: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Job {
     fn write(self) -> Result<Written> {
-        let (bytes, notes) = super::write_bytes(&self.write, self.cmd, &self.path, &self.opts)?;
+        let (bytes, mut notes) = super::write_bytes(&self.write, self.cmd, &self.path, &self.opts)?;
         let (lost, dwg_notes) = if drops_unknown(&self.path) {
             (super::not_saved_as(&self.from, self.version), super::dwg_notes(&self.from, self.version))
         } else {
@@ -252,8 +269,11 @@ impl Job {
         };
         if let Some(stamp) = self.expected {
             let found = crate::disk_stamp::compare(std::path::Path::new(&self.path), stamp, super::MAX_DRAWING_BYTES);
-            super::unchanged(self.cmd, &self.path, found)?;
+            if let Some(why) = super::changed(&self.path, found) {
+                return Err(super::refuse_save(self.cmd, &why));
+            }
         }
+        notes.extend(super::lock_before_writing(self.cmd, &self.path, self.instance.as_deref(), self.refuse_locked, self.lock)?);
         super::store(&self.path, &bytes)?;
         Ok(Written { bytes: bytes.len(), stamp: DiskStamp::of(&bytes), notes, lost, dwg_notes })
     }
