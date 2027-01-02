@@ -6235,7 +6235,7 @@ fn a_screen_build_keeps_wrapped_multileader_text_and_multiline_attributes() {
         constant: false,
         prompt: String::new(),
         props: Default::default(),
-        multiline: Some(cadcraft_doc::MultilineAttrib { mtext: note(), read_as: text.value.clone() }),
+        multiline: Some(cadcraft_doc::MultilineAttrib { mtext: note(), read_as: text.value.clone(), single_line: None }),
         modes: Default::default(),
     };
     let mut a = Drawing::new_imperial();
