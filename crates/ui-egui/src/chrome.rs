@@ -294,13 +294,13 @@ pub fn file_tabs(app: &mut CadApp, ui: &mut egui::Ui) {
                 ui.painter().text(pos2(pos.x + name_w, tr.center().y), egui::Align2::LEFT_CENTER, mark, crate::theme::body(), color);
             }
             let resp = if cut { resp.on_hover_text(format!("{label}{mark}")) } else { resp };
-            let mut close = false;
+            let mut close = closable && resp.middle_clicked();
             if closable && (active || hovered) {
                 let cr = Rect::from_center_size(pos2(tr.right() - 11.0, tr.center().y), vec2(12.0, 12.0));
                 let cresp = ui.interact(cr, id.with("x"), Sense::click());
                 icons::paint(ui.painter(), cr, Icon::Close, false);
                 icons::describe_control(ui, &cresp, &format!("Close {label}"), None, false);
-                close = cresp.clicked();
+                close |= cresp.clicked() || cresp.middle_clicked();
             }
             icons::describe_control(ui, &resp, label, Some(active), true);
             ui.painter().vline(tr.right(), tr.y_range(), Stroke::new(1.0, t.border));
@@ -446,16 +446,11 @@ pub fn file_tabs(app: &mut CadApp, ui: &mut egui::Ui) {
                 });
             });
         }
-        // The wheel goes through the Start tab and the drawings, also those without a tab in view.
-        let at = if app.ui.start_tab { 0 } else { current.map_or(0, |i| i + 1) };
-        match crate::tab_wheel::turned_to(ui, r, at, titles.len() + 1) {
-            Some(0) => app.ui.start_tab = true,
-            Some(i) => switch_to = Some(i - 1),
-            None => {}
-        }
-        if let Some(i) = switch_to {
+        if wheel_turns_drawings(app, ui, r) || switch_to.is_some() {
             // Picking a drawing, even the current one, brings its tab into view.
             ui.ctx().data_mut(|d| d.insert_temp(run_id, (plan.shown.start, uid, false)));
+        }
+        if let Some(i) = switch_to {
             let _ = app.run("document.switch", json!({ "index": i }));
             app.ui.start_tab = false;
         }
@@ -463,6 +458,20 @@ pub fn file_tabs(app: &mut CadApp, ui: &mut egui::Ui) {
             app.request_close(Some(i));
         }
     });
+}
+
+/// The wheel over the file tab bar: each notch does what Ctrl+Tab (down) or Ctrl+Shift+Tab (up) does,
+/// so it goes round the drawings and never to the Start tab (#5602). True when it turned.
+fn wheel_turns_drawings(app: &mut CadApp, ui: &egui::Ui, bar: Rect) -> bool {
+    let range = if crate::menus::can_cycle_drawings(app) { isize::MIN..=isize::MAX } else { 0..=0 };
+    // A step at a time, in the order of the notches: the first one from the Start tab only leaves it.
+    let steps = crate::tab_wheel::turned_by(ui, bar, range);
+    for step in &steps {
+        for _ in 0..step.unsigned_abs() {
+            crate::menus::activate(app, if *step > 0 { "document.next" } else { "document.prev" });
+        }
+    }
+    !steps.is_empty()
 }
 
 /// Width of the Start tab.
@@ -626,9 +635,15 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
             let left = std::time::Duration::try_from_secs_f64((5000.0 - (crate::now_ms() - at)) / 1000.0).unwrap_or_default();
             ui.ctx().request_repaint_after(left);
         }
+        // The layout to open at the end of the frame.
+        let mut switch = None;
+        // The add button stays left of the tabs, so it keeps its place when they don't all fit.
         let plus = Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(18.0, 18.0));
-        if icons::button_at(ui, ui.scope_id().with("add_layout"), plus, Icon::Plus, crate::tl!("New layout"), None).clicked() {
-            let _ = app.run("layout.new", json!({}));
+        if icons::button_at(ui, ui.scope_id().with("add_layout"), plus, Icon::Plus, crate::tl!("New layout"), None).clicked()
+            && let Ok(v) = app.run("layout.new", json!({}))
+            && let Some(n) = v.get("name").and_then(serde_json::Value::as_str)
+        {
+            switch = Some(n.to_string());
         }
         x += 22.0;
         let list = Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(18.0, 18.0));
@@ -695,7 +710,7 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
         }
         // The Layout Mode toggle, right-aligned before the annotation scale, and left of the sheet toggle in a layout.
         coord_right = layout_mode_button(app, ui, &ui.painter().clone(), &t, coord_right, r.center().y);
-        // Layout tabs: Model, "+", then the layouts that fit before the right-hand controls (the
+        // Layout tabs: Model, then the layouts that fit before the right-hand controls (the
         // current one always); the layout list reaches the rest.
         let mut tabs: Vec<String> = vec!["Model".into()];
         let cur = app.session.state().map(|s| match &s.space {
@@ -718,9 +733,9 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
         let tab_max = LAYOUT_TAB_TEXT + tab_pad;
         let widths: Vec<f32> = faces.iter_mut().map(|tab| tab.measure_in(ui, Proposal::Ideal).x.min(tab_max) + 2.0).collect();
         let active_tab = tabs.iter().position(|n| cur.as_deref().is_ok_and(|c| c == n));
-        // Model and "+" stay; the layouts share what is left.
+        // Model stays; the layouts share what is left.
         let layouts = widths.get(1..).unwrap_or_default();
-        let room = limit - x - widths.first().copied().unwrap_or(0.0) - 22.0;
+        let room = limit - x - widths.first().copied().unwrap_or(0.0);
         let active_layout = active_tab.and_then(|a| a.checked_sub(1));
         let mut shown = visible_tabs(layouts, active_layout, room);
         let hidden = shown.len() < layouts.len();
@@ -728,7 +743,6 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
             shown = visible_tabs(layouts, active_layout, room - 22.0);
         }
         let clip = Rect::from_min_max(r.min, pos2(limit.max(r.left()), r.bottom()));
-        let mut switch = None;
         let tabs_left = x;
         for (i, (name, face)) in tabs.iter().zip(faces).enumerate() {
             if i > 0 && !shown.contains(&(i - 1)) {
@@ -747,16 +761,6 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
             }
             crate::shortcut_menus::attach_region(app, ui, &resp, |app| crate::shortcut_menus::layout_tab_entries(app, name));
             x += w + 2.0;
-            if i == 0 {
-                let pr = Rect::from_min_size(pos2(x, r.top() + 5.0), vec2(16.0, 16.0));
-                if icons::button_at(ui, ui.scope_id().with("layout_plus"), pr, Icon::Plus, crate::tl!("New layout"), None).clicked()
-                    && let Ok(v) = app.run("layout.new", json!({}))
-                    && let Some(n) = v.get("name").and_then(serde_json::Value::as_str)
-                {
-                    switch = Some(n.to_string());
-                }
-                x += 22.0;
-            }
         }
         // The layouts that didn't fit, behind a button after the last tab shown.
         if hidden {

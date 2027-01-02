@@ -4010,6 +4010,7 @@ fn mtext_background_mask_resolves_bylayer_byblock_and_nonfinite_rotation() {
                     background: Some(cadcraft_doc::MTextBackground { mask: 1, color: Some(Color::ByBlock), scale: 1.5 }),
                 },
                 read_as: "ATTR".into(),
+                single_line: None,
             }),
             invisible: false,
             constant: false,
@@ -5052,6 +5053,36 @@ fn a_viewport_past_the_layout_limit_is_reported_as_left_out() {
         let l = build_with(past, last);
         assert_eq!((l.truncated, l.left_out), (lost, lost), "{what}");
     }
+}
+
+/// Viewports past the limit build a bounded number of clip outlines, and none once the list is
+/// known to leave something out (#5675).
+#[test]
+fn viewports_past_the_layout_limit_build_few_clips() {
+    let paper = Space::Paper("Layout1".into());
+    // `plain` viewports that show the model, then `clipped` ones turned off, all with one clip boundary.
+    let build_with = |plain: usize, clipped: usize| {
+        let mut d = Drawing::new_imperial();
+        let vertices = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(|(x, y)| PolyVertex::new(Vec2::new(x, y))).to_vec();
+        let outline = cadcraft_doc::LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false };
+        let outline = d.add(&paper, Common::default(), EntityKind::LwPolyline(outline)).unwrap();
+        for i in 0..plain + clipped {
+            let mut view = vp(Vec2::new(5.0, 5.0), 10.0, 10.0, Vec2::new(5.0, 5.0), 10.0, 2);
+            view.on = i < plain;
+            view.clip = (i >= plain).then_some(outline);
+            d.add(&paper, Common::default(), EntityKind::Viewport(view)).unwrap();
+        }
+        crate::viewports::CLIPS_BUILT.with(|n| n.set(0));
+        let l = build_plot(&d, &paper, &Options::default());
+        (l, crate::viewports::CLIPS_BUILT.with(std::cell::Cell::get))
+    };
+    let max = crate::MAX_VIEWPORTS;
+    // As many again as the drawn ones are checked; those after them are not, and that is said.
+    let (l, built) = build_with(0, 3 * max);
+    assert!(built <= 2 * max && l.truncated && l.left_out, "{built} clips, left out {}", l.left_out);
+    // The last plain viewport is past the limit and left out: nothing after it needs a check.
+    let (l, built) = build_with(max + 1, 10);
+    assert!(built == 0 && l.truncated && l.left_out, "{built} clips, left out {}", l.left_out);
 }
 
 /// What a spent build leaves out is what would have been drawn: a model object that is hidden, on

@@ -38,6 +38,10 @@ pub(crate) const PLOT_SETTINGS_KEY: &str = "ACAD_PLOTSETTINGS";
 pub(crate) const HANDSEED_KEY: &str = "CADCRAFT_HANDSEED";
 /// Named-object-dictionary key of the XRECORD holding the current multileader style.
 pub(crate) const MLEADER_STYLE_KEY: &str = "CADCRAFT_MLEADERSTYLE";
+/// Named-object-dictionary key of the XRECORD holding `CHAMMODE` (1 = length and angle; 0 is the
+/// default) for DXF saves. AutoCAD's DXF Reference does not list `$CHAMMODE` in HEADER, and DWG
+/// omits it while the DWG bridge drops `CHAMFERC`/`CHAMFERD`.
+pub(crate) const CHAMMODE_KEY: &str = "CADCRAFT_CHAMMODE";
 /// Named-object-dictionary key of the XRECORD holding model space's current UCS name ($UCSNAME,
 /// which the DWG bridge drops).
 pub(crate) const UCS_NAME_KEY: &str = "CADCRAFT_UCSNAME";
@@ -503,8 +507,13 @@ pub(crate) fn transparency_from_dxf(v: i64) -> Option<u8> {
     u8::try_from(100u32.saturating_sub(opaque).min(90)).ok()
 }
 
-/// An xdata string cut to the 255 bytes a `1000` group may hold, at a character boundary.
-pub(crate) fn xdata_str(s: &str) -> &str {
+/// An xdata string cut to the 255 bytes a `1000` group may hold, at a character boundary. Whole
+/// for the DWG bridge: a DWG holds more from 2007, and before it the writer cuts by the bytes in
+/// the file's code page and says so (`dxf_write::cut_long_xdata`).
+pub(crate) fn xdata_str(s: &str, bridge: bool) -> &str {
+    if bridge {
+        return s;
+    }
     let mut end = s.len().min(255);
     while !s.is_char_boundary(end) {
         end -= 1;

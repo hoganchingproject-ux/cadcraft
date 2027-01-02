@@ -169,7 +169,7 @@ pub fn save(app: &mut CadApp) -> Option<bool> {
     let saved = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = saved.clone();
     let name = st.suggested_name(&title);
-    let r = app.pick_then(crate::Pick::Save(name), move |app, path| {
+    let r = app.pick_then(crate::Pick::SaveAs(name), move |app, path| {
         // A file being written now counts as there when names are checked.
         app.wait_for_save();
         let r = destination(&path, st.file_type.ext()).and_then(|p| {
@@ -263,13 +263,31 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 });
             });
         });
-    app.saveas = Some(st);
+    app.saveas = Some(st.clone());
     // Closed once saved, or when there is no picker to ask (the command line says how to save).
-    if cancel || (save_clicked && save(app) != Some(false)) {
+    let saved = if save_clicked && !cancel { save(app) } else { Some(false) };
+    if cancel || saved != Some(false) {
         *open = false;
+        if saved == Some(true) {
+            let not_done: crate::NotDone = Box::new(move |app| reopen(app, st));
+            // A picker that answers later may still be cancelled, and a file still being written can fail.
+            match &mut app.pending_pick {
+                Some(pending) => pending.not_done = Some(not_done),
+                None => app.if_not_saved(Some(not_done)),
+            }
+        }
     }
     if !*open {
         app.saveas = None;
+    }
+}
+
+/// Show the window again with the choices `st` after a picker that saved nothing, unless another
+/// drawing or dialog has taken its place.
+fn reopen(app: &mut CadApp, st: SaveAsState) {
+    if app.ui.dialog.is_none() && st.drawing_uid == app.session.state().ok().map(|s| s.uid) {
+        app.saveas = Some(st);
+        app.ui.dialog = Some("saveas".into());
     }
 }
 

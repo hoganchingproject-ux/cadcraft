@@ -1,7 +1,9 @@
 use super::common::{T, common, entity_groups, first_outside_app, ocs, off_axis, outside_app, plan_frame, plan_of_tilted, run_points, tilted};
 use super::hatch::{CurvePoints, hatch};
 use super::mtext_dxf;
-use super::text::{attdef, attrib_modes, attrib_props, attrib_text_groups, flatten_tilted, mtext_from, multiline_attrib, split_embedded, text_from};
+use super::text::{
+    attdef, attrib_modes, attrib_props, attrib_text_groups, flatten_tilted, keep_single_line, mtext_from, multiline_attrib, split_embedded, text_from,
+};
 use super::{
     Arc, Attrib, AttribModes, Circle, Common, DimKind, Dimension, Ellipse, EntityKind, Face3d, Handle, HashMap, Helix, HelixConstrain, Insert,
     Leader, Line, LwPolyline, MAX_FRAME_CHARS, Point, PolyVertex, Polyline3d, RawTag, RayLine, Rx, Solid, Spline, Table, TableCell, Tag, Tolerance,
@@ -255,7 +257,8 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
     let flags = t.i(70).unwrap_or(0);
     let closed = flags & 1 != 0;
     // AutoCAD ends a closed spline's fit points with the first again; here it is implied.
-    if closed && fit.len() > 3 && fit.first().zip(fit.last()).is_some_and(|(a, b)| a.near(*b, 1e-12)) {
+    let closing = closed && fit.len() > 3 && fit.first().zip(fit.last()).is_some_and(|(a, b)| a.near(*b, 1e-12));
+    if closing {
         fit.pop();
     }
     let tangent = |c: i32| t.f(c).map(|_| t.p(c).xy());
@@ -277,6 +280,9 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
     // closes), keeps it through fit-point edits and writes it back as it read it.
     let fit_opts = cadcraft_geom::FitOptions { knots: stated.unwrap_or_default(), start_tangent: tangent(12), end_tangent: tangent(13), tolerance }
         .sanitized_keeping_length();
+    if from_dwg && closing && fit_opts.start_tangent.is_none() && fit_opts.end_tangent.is_none() {
+        corner_at_the_first(&mut fit);
+    }
     let mut sp = Spline { degree, knots, control, weights, fit: fit.clone(), closed, fit_opts };
     // Rebuilt only while the fitter passes through the points: an open fit of up to
     // MAX_INTERP_POINTS, a closed one of one fewer (its fallback adds a point). Above that it makes
@@ -285,7 +291,13 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
     // converter's output.
     let most = cadcraft_geom::MAX_INTERP_POINTS - usize::from(closed);
     let rebuilt = (2..=most).contains(&fit.len());
-    if spacing.is_some() && rebuilt || !sp.is_valid() && fit.len() >= 2 {
+    // The converter's interpolation also takes an end tangent as a direction, so one of another
+    // length than 1 is rebuilt as ours, which takes the length. Only in plan: ours has no heights.
+    let heights = t.all_f(31);
+    let level = heights.windows(2).all(|w| w.first() == w.get(1));
+    let sized = |v: Vec3| v.z == 0.0 && v.len() > 1e-12 && (v.len() - 1.0).abs() > 1e-9;
+    let stretched = from_dwg && level && [12, 13].into_iter().any(|c| t.f(c).is_some() && sized(t.p(c)));
+    if (spacing.is_some() || stretched) && rebuilt || !sp.is_valid() && fit.len() >= 2 {
         sp = Spline::fit_with_end_derivatives(&fit, sp.closed, fit_opts);
     } else if !sp.is_valid() && sp.control.len() >= 2 {
         sp = Spline::from_control(sp.control.clone(), degree);
@@ -302,6 +314,17 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
         sp.fit_opts.end_tangent = None;
     }
     sp
+}
+
+/// A DWG's fit data without end tangents gives the curve free ends, so where such a spline closes
+/// it has a corner. A closed fit keeps a corner as a fit point given twice, and the one where it
+/// closes as its first: so the fit points give the curve the file has, and a refit through them
+/// keeps the corner. A list that has a fit point twice there already stays as it is.
+fn corner_at_the_first(fit: &mut Vec<Vec2>) {
+    let Some(first) = fit.first().copied() else { return };
+    if [fit.get(1), fit.last()].into_iter().flatten().all(|q| !q.near(first, 1e-12)) {
+        fit.insert(0, first);
+    }
 }
 
 /// A closed spline that keeps a tangent where it closes: AutoCAD's closed fit spline, with three
@@ -364,39 +387,7 @@ pub(super) fn entity_with_table_budget(
         }
         "MTEXT" => EntityKind::MText(mtext_from(tags, &c)),
         "ATTDEF" => EntityKind::AttDef(attdef(tags, &mut c)),
-        "INSERT" => {
-            // A mirrored block reference comes with extrusion (0,0,-1): its insertion point, scale,
-            // rotation and column spacing are in that OCS, where x runs the other way. In the WCS that
-            // is the mirrored point, a negative x scale, the opposite rotation and a negative column
-            // spacing. Noise of up to 1e-3 in the extrusion's x/y moves the projection by ~1e-7 of the
-            // size, so it still counts as mirrored. A truly tilted extrusion (block plane not parallel
-            // to XY) needs the full 3D block transform, which Insert cannot hold; it is left as read,
-            // and so are its ATTRIBs facing up (`reference_left_tilted`).
-            let n = c.extrusion;
-            let mirrored = mirrored_reference(n);
-            let mut p = t.p(10);
-            let mut scale = Vec3::new(t.fd(41, 1.0), t.fd(42, 1.0), t.fd(43, 1.0));
-            let mut rotation = t.fd(50, 0.0).to_radians();
-            let mut col_spacing = t.fd(44, 0.0);
-            if mirrored {
-                p = ocs(&c, p);
-                scale.x = -scale.x;
-                rotation = -rotation;
-                col_spacing = -col_spacing;
-            }
-            EntityKind::Insert(Insert {
-                block: t.s(2).unwrap_or_default(),
-                insert: p,
-                scale,
-                rotation,
-                attribs: Vec::new(),
-                cols: t.i(70).unwrap_or(1).clamp(1, 10_000) as u32,
-                rows: t.i(71).unwrap_or(1).clamp(1, 10_000) as u32,
-                col_spacing,
-                row_spacing: t.fd(45, 0.0),
-                clip: None,
-            })
-        }
+        "INSERT" => EntityKind::Insert(block_reference(&t, &c)),
         "DIMENSION" => {
             let ty = t.i(70).unwrap_or(0) & 0x0f;
             let kind = match ty {
@@ -966,6 +957,41 @@ pub(super) fn polyline_entity(
     Some((c, k, extra))
 }
 
+/// The block reference the `AcDbBlockReference` groups `t` give an entity with `c`'s extrusion.
+pub(super) fn block_reference(t: &T, c: &Common) -> Insert {
+    // A mirrored block reference comes with extrusion (0,0,-1): its insertion point, scale,
+    // rotation and column spacing are in that OCS, where x runs the other way. In the WCS that
+    // is the mirrored point, a negative x scale, the opposite rotation and a negative column
+    // spacing. Noise of up to 1e-3 in the extrusion's x/y moves the projection by ~1e-7 of the
+    // size, so it still counts as mirrored. A truly tilted extrusion (block plane not parallel
+    // to XY) needs the full 3D block transform, which Insert cannot hold; it is left as read,
+    // and so are its ATTRIBs facing up (`reference_left_tilted`).
+    let n = c.extrusion;
+    let mirrored = mirrored_reference(n);
+    let mut p = t.p(10);
+    let mut scale = Vec3::new(t.fd(41, 1.0), t.fd(42, 1.0), t.fd(43, 1.0));
+    let mut rotation = t.fd(50, 0.0).to_radians();
+    let mut col_spacing = t.fd(44, 0.0);
+    if mirrored {
+        p = ocs(c, p);
+        scale.x = -scale.x;
+        rotation = -rotation;
+        col_spacing = -col_spacing;
+    }
+    Insert {
+        block: t.s(2).unwrap_or_default(),
+        insert: p,
+        scale,
+        rotation,
+        attribs: Vec::new(),
+        cols: t.i(70).unwrap_or(1).clamp(1, 10_000) as u32,
+        rows: t.i(71).unwrap_or(1).clamp(1, 10_000) as u32,
+        col_spacing,
+        row_spacing: t.fd(45, 0.0),
+        clip: None,
+    }
+}
+
 /// Whether a block reference with extrusion `n` is mirrored: (0,0,-1), up to noise of 1e-3 in x and
 /// y. The INSERT arm maps such a reference's point, scale, rotation and column spacing.
 fn mirrored_reference(n: Vec3) -> bool {
@@ -1000,7 +1026,7 @@ pub(super) fn insert_attribs(recs: &[(String, &[Tag])], i: &mut usize, left_tilt
             let tt = T(t2);
             // A multiline attribute has its text as embedded MTEXT after its own groups.
             let (own, embedded) = split_embedded(t2);
-            let multiline = multiline_attrib(embedded, &common(&tt));
+            let mut multiline = multiline_attrib(embedded, own);
             let text_groups = attrib_text_groups(own, multiline.is_some());
             let own = T(own);
             let mut text = text_from(&T(&text_groups), true);
@@ -1009,8 +1035,9 @@ pub(super) fn insert_attribs(recs: &[(String, &[Tag])], i: &mut usize, left_tilt
             if !left_tilted {
                 flatten_tilted(&mut text, &own);
             }
-            if let Some(m) = &multiline {
+            if let Some(m) = &mut multiline {
                 text.value.clone_from(&m.read_as);
+                keep_single_line(m, &own, &text);
             }
             attribs.push(Attrib {
                 tag: own.s(2).unwrap_or_default(),

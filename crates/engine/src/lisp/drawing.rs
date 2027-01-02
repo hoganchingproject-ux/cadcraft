@@ -154,6 +154,12 @@ pub fn command(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
             }
             other => return Err(LispError::bad_arg("command argument", other)),
         }
+        // The routine belongs to its drawing: once a command of its own (NEW, CLOSE) has
+        // made another one current and ended, nothing more of it may run there, the rest of
+        // this call included. A quit passes `vl-catch-all-apply`; the run ends it as a notice.
+        if ctx.s.running.is_none() && ctx.s.lisp_left_its_drawing() {
+            return Err(LispError::quit(super::LEFT_DRAWING));
+        }
     }
     Ok(Flow::Value(Value::Nil))
 }
@@ -1515,6 +1521,16 @@ pub fn entmod(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         && new.attribs.is_empty()
     {
         new.attribs = was.attribs.clone();
+    }
+    // A multiline ATTDEF's single-line fields as read (#4174) are not in its list, which holds the
+    // whole value as group 1: a list that gives back the text and the multiline text as they were
+    // read is no edit of them, so they are kept. Any other list makes them again from its values.
+    if let (cadcraft_doc::EntityKind::AttDef(new), cadcraft_doc::EntityKind::AttDef(was)) = (&mut kind, &old.kind)
+        && let (Some(now), Some(read)) = (new.multiline.as_mut(), was.single_line_as_read())
+        && new.text == read.text
+        && now.mtext == read.mtext
+    {
+        now.single_line = was.multiline.as_ref().and_then(|m| m.single_line.clone());
     }
     // An image's position lock is the entity's own metadata, and entmod rebuilds the entity from
     // a list that need not carry it. A locked placement is not changed through entmod at all

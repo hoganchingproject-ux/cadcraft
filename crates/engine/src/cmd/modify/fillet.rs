@@ -85,8 +85,27 @@ pub(crate) fn fillet_lines(
     let k2 = keep(&l2, p2);
     let u1 = (k1 - x).normalized();
     let u2 = (k2 - x).normalized();
+    // The corner takes `d` of the line that runs from it to `k`. Nothing is changed when a line has
+    // less than that, or, when the lines are trimmed, exactly that and would be left with no length
+    // (as for parallel lines). The far end `half_line` gave a ray or xline is no limit when the
+    // lines are left alone: that side has no end, and the original objects are put back.
+    let unbounded_end = |e: &Entity, k: Vec2| match &e.kind {
+        EntityKind::Ray(r) | EntityKind::XLine(r) => k == half_line(r, Some(true)).b || k == half_line(r, Some(false)).b,
+        _ => false,
+    };
+    let fits = |e: &Entity, k: Vec2, d: f64| {
+        if !trim && unbounded_end(e, k) {
+            return true;
+        }
+        let has = k.dist(x);
+        let tol = 1e-12_f64.max(has * 1e-12).max(x.len() * 4.0 * f64::EPSILON);
+        d <= tol || if trim { d < has - tol } else { d <= has + tol }
+    };
     let mut new_arc = None;
     let (t1, t2) = if let Some((d1, d2)) = chamfer {
+        if !(fits(&e1, k1, d1) && fits(&e2, k2, d2)) {
+            return Err(EngineError::Other("The chamfer distances are too large.".into()));
+        }
         (x + u1 * d1, x + u2 * d2)
     } else if radius <= 1e-12 {
         (x, x)
@@ -96,6 +115,9 @@ pub(crate) fn fillet_lines(
             return Err(EngineError::Other("Lines are parallel.".into()));
         }
         let dist = radius / half.tan();
+        if !(fits(&e1, k1, dist) && fits(&e2, k2, dist)) {
+            return Err(EngineError::Other("Radius is too large.".into()));
+        }
         let t1 = x + u1 * dist;
         let t2 = x + u2 * dist;
         let bis = (u1 + u2).normalized();
@@ -394,6 +416,13 @@ fn trim_mode(s: &Session) -> bool {
     s.try_doc().map(|d| d.header.i64("TRIMMODE", 1) != 0).unwrap_or(true)
 }
 
+/// FILLET's current mode and radius as displayed above the command prompt.
+fn fillet_settings(s: &Session) -> Result<String> {
+    let d = s.doc()?;
+    let mode = if trim_mode(s) { "TRIM" } else { "NOTRIM" };
+    Ok(format!("Current settings: Mode = {mode}, Radius = {}", fmt_d(s, d.header.f64("FILLETRAD", 0.0))))
+}
+
 /// The chamfer CHAMFER uses now: two distances, or length and angle when CHAMMODE = 1.
 fn chamfer_cut(s: &Session) -> Result<ChamferCut> {
     let h = &s.doc()?.header;
@@ -426,7 +455,7 @@ impl Interactive for FilletM {
                 format!("({mode} mode) Current chamfer Dist1 = {}, Dist2 = {}", dist("CHAMFERA"), dist("CHAMFERB"))
             }
         } else {
-            format!("Current settings: Mode = {}, Radius = {}", if trim { "TRIM" } else { "NOTRIM" }, fmt_d(s, d.header.f64("FILLETRAD", 0.0)))
+            fillet_settings(s)?
         };
         s.echo(msg);
         Ok(Step::Continue)
@@ -500,6 +529,7 @@ impl Interactive for FilletM {
                 (false, _) => {
                     if let Some(v) = v {
                         d.header.set_f64("FILLETRAD", v);
+                        s.echo(fillet_settings(s)?);
                     }
                     self.asking = 0;
                 }
@@ -631,6 +661,9 @@ impl FilletM {
             FilletAsk::Trim => {
                 if let Some(v) = flag("t", "n")? {
                     d.header.set_i64("TRIMMODE", v);
+                    if !self.chamfer {
+                        s.echo(fillet_settings(s)?);
+                    }
                 }
             }
             FilletAsk::Method => {
